@@ -2,22 +2,18 @@
 
 ``MigrationRunConfig.from_inp_file`` is the single place that turns a raw
 ``.inp`` file into typed, range-checked values; ``migration_runner.py`` then
-works with one object instead of ~30 loose locals. Filesystem-touching
-validation (``DftSetup.validate``) is kept separate from parsing so the
-config can be constructed and unit-tested without a populated directory.
+works with one object instead of ~30 loose locals. Parsing does not touch the
+files the config points to, so it can be unit-tested without them.
 """
 
 from __future__ import annotations
 
 import configparser
 import os
-import re
-import shutil
 from dataclasses import dataclass
 from typing import Optional
 
 _VALID_FAMILY_MODES = {"all", "direct", "tetrahedral", "octahedral"}
-_KSPACING_RE = re.compile(r"(?im)^\s*KSPACING\s*=")
 
 
 def load_inp_file(path: str) -> configparser.ConfigParser:
@@ -35,19 +31,12 @@ def load_inp_file(path: str) -> configparser.ConfigParser:
 
 @dataclass(frozen=True)
 class DftSetup:
-    """Shared DFT reference files, copied to the output dir and symlinked
-    into every per-structure subfolder.
+    """Where the shared single-point inputs come from.
 
-    ``potcar``/``incar``/``dft_job`` are always required when the section is
-    enabled. ``kpoints`` may be omitted if the referenced INCAR supplies a
-    ``KSPACING`` fallback instead — that is only checked by :meth:`validate`,
-    not at parse time, since it requires reading the INCAR file.
+    Only the folder path is parsed here; ``file_input_package`` reads the files.
     """
 
-    potcar: str
-    incar: str
-    dft_job: str
-    kpoints: Optional[str] = None
+    input_dir: str
 
     @classmethod
     def from_config(cls, cfg: configparser.ConfigParser) -> Optional["DftSetup"]:
@@ -57,74 +46,58 @@ class DftSetup:
         if not cfg.getboolean("dft_setup", "enabled", fallback=True):
             return None
 
-        def _required(key: str) -> str:
-            value = cfg.get("dft_setup", key, fallback="").strip()
-            if not value:
-                raise ValueError(
-                    f"Missing required key '{key}' under [dft_setup]. "
-                    "Set 'enabled = false' under [dft_setup] to skip DFT "
-                    "reference-file staging entirely."
-                )
-            return value
-
-        potcar = _required("path_to_potcar")
-        incar = _required("path_to_incar")
-        dft_job = _required("path_to_dft_job")
-        kpoints = cfg.get("dft_setup", "path_to_kpoints", fallback="").strip() or None
-        return cls(potcar=potcar, incar=incar, dft_job=dft_job, kpoints=kpoints)
-
-    def validate(self) -> None:
-        """Raise if a required file is missing, applying the KSPACING fallback."""
-        for label, path in (
-            ("path_to_potcar", self.potcar),
-            ("path_to_incar", self.incar),
-            ("path_to_dft_job", self.dft_job),
-        ):
-            if not os.path.isfile(path):
-                raise FileNotFoundError(f"[dft_setup] {label} not found: {path}")
-
-        if self.kpoints:
-            if not os.path.isfile(self.kpoints):
-                raise FileNotFoundError(
-                    f"[dft_setup] path_to_kpoints not found: {self.kpoints}"
-                )
-            return
-
-        with open(self.incar, "r", encoding="utf-8", errors="ignore") as fh:
-            incar_text = fh.read()
-        if not _KSPACING_RE.search(incar_text):
+        old_keys = [key for key in cfg.options("dft_setup") if key.startswith("path_to_")]
+        if old_keys:
             raise ValueError(
-                "[dft_setup] path_to_kpoints was not given, and INCAR "
-                f"'{self.incar}' has no KSPACING entry — provide a KPOINTS "
-                "file or add KSPACING to the INCAR."
+                f"[dft_setup] no longer supports {', '.join(old_keys)}. Set "
+                "'input_dir' to a folder with INCAR, POTCAR, single_point.job "
+                "and optionally KPOINTS."
             )
+        input_dir = cfg.get("dft_setup", "input_dir", fallback="").strip()
+        if not input_dir:
+            raise ValueError(
+                "Missing required key 'input_dir' under [dft_setup]. Set "
+                "'enabled = false' to skip staging the single-point inputs."
+            )
+        return cls(input_dir=input_dir)
 
-    def _file_map(self) -> dict:
-        file_map = {
-            "POTCAR": self.potcar,
-            "INCAR": self.incar,
-            os.path.basename(self.dft_job): self.dft_job,
+
+# ---------------------------------------------------------------------------
+# [database]
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DatabaseSetup:
+    """Where and as what the run is entered into the ML tables.
+
+    Only the values are parsed here; ``ml_database.register`` writes the rows.
+    """
+
+    db_path: str
+    set_name: str
+    author: str
+    description: Optional[str] = None
+
+    @classmethod
+    def from_config(cls, cfg: configparser.ConfigParser) -> Optional["DatabaseSetup"]:
+        """Return ``None`` if [database] is absent or ``enabled = false`` (the default)."""
+        if not cfg.has_section("database"):
+            return None
+        if not cfg.getboolean("database", "enabled", fallback=False):
+            return None
+
+        values = {
+            key: cfg.get("database", key, fallback="").strip()
+            for key in ("db_path", "set_name", "author")
         }
-        if self.kpoints:
-            file_map["KPOINTS"] = self.kpoints
-        return file_map
-
-    def stage(self, output_dir: str) -> None:
-        """Copy the shared files into *output_dir* and relative-symlink them
-        into every existing structure subfolder directly under it."""
-        file_map = self._file_map()
-        for dest_name, src_path in file_map.items():
-            shutil.copy2(src_path, os.path.join(output_dir, dest_name))
-
-        for entry in sorted(os.listdir(output_dir)):
-            struct_dir = os.path.join(output_dir, entry)
-            if not os.path.isdir(struct_dir):
-                continue
-            for dest_name in file_map:
-                link_path = os.path.join(struct_dir, dest_name)
-                if os.path.lexists(link_path):
-                    continue
-                os.symlink(os.path.join("..", dest_name), link_path)
+        missing = [key for key, value in values.items() if not value]
+        if missing:
+            raise ValueError(
+                f"Missing required key(s) {', '.join(missing)} under [database]. "
+                "Set 'enabled = false' to skip writing to the database."
+            )
+        description = cfg.get("database", "description", fallback="").strip()
+        return cls(**values, description=description or None)
 
 
 # ---------------------------------------------------------------------------
@@ -166,6 +139,7 @@ class MigrationRunConfig:
     output_dir_raw: str
 
     dft_setup: Optional[DftSetup] = None
+    database: Optional[DatabaseSetup] = None
 
     @classmethod
     def from_inp_file(cls, path: str) -> "MigrationRunConfig":
@@ -206,6 +180,7 @@ class MigrationRunConfig:
             write_extxyz=cfg.getboolean("output", "write_extxyz", fallback=False),
             output_dir_raw=cfg.get("output", "output_dir", fallback="").strip(),
             dft_setup=DftSetup.from_config(cfg),
+            database=DatabaseSetup.from_config(cfg),
         )
         config._validate()
         return config

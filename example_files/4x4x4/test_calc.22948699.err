@@ -1,0 +1,9 @@
+ 
+Do not use this module if you do not own a valid VASP group license.
+Cite VASP in your publications according to VASP documentation.
+Read 'module help chem/vasp/6.2.1', 'vasp -help' and 'vasp-pot -help' before using VASP.
+ 
+
+real	27m25,125s
+user	0m2,179s
+sys	0m0,974s

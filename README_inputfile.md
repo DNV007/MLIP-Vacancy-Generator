@@ -31,14 +31,17 @@ For each symmetry-unique vacancy combination the runner:
 
 Output files land in a directory named after the POSCAR file and defect
 recipe (e.g. `POSCAR_Mg1_migration_dataset/`) unless `output_dir` is set
-explicitly.  Four metadata files are always written:
+explicitly.  These files are always written into it:
 
 | File | Contents |
 |---|---|
 | `metadata.csv` | one row per written structure |
 | `metadata.json` | same data in JSON |
-| `summary.json` | run parameters and structure counts |
+| `summary.json` | run parameters and structure counts, incl. the absolute paths of the input structure (`poscar_file_abs`) and of the DFT input folder (`dft_input_dir`, `null` without `[dft_setup]`) |
 | `report.json` | aggregated statistics |
+| `base_structure.vasp` | the defect-free cell the structures were generated from (the supercell if one was built); all atom indices in the metadata refer to it |
+
+With `[database]` enabled, `ml_database.json` is written as well (see below).
 
 ---
 
@@ -148,51 +151,132 @@ parent structure).
 
 ### `[dft_setup]`
 
-Stages the shared input files needed to run DFT single-point reference
-calculations on every generated structure (POTCAR, INCAR, KPOINTS, and a
-job-submission script). Since these parameters are the same for every
-structure in a dataset, each file is copied **once** into the output
-directory (the "parent" folder) and then relative-symlinked into every
-per-structure subfolder (the "child" folders) — so calculations stay
-self-consistent even if the whole output directory is later moved, renamed,
-or copied to another machine.
+Stages the shared inputs for the DFT single-point calculation of every
+generated structure. They come from one folder, `input_dir`:
+
+| File in `input_dir` | Required | Description |
+|---|---|---|
+| `INCAR` | yes | Single-point settings. |
+| `POTCAR` | yes | Must match the species order of the generated POSCARs. |
+| `single_point.job` | yes | Job script that starts VASP in the current folder. |
+| `KPOINTS` | only without `KSPACING` | May be left out if the INCAR sets `KSPACING`. |
+
+The names must match exactly; other files in the folder are ignored. The parent
+structure is still set by `poscar_file` under `[structure]`.
 
 | Key | Default | Description |
 |---|---|---|
-| `enabled` | `true` | Set to `false` to skip DFT reference-file staging entirely — no keys below are required or validated in that case. |
-| `path_to_potcar` | **required** if enabled | Path to the POTCAR file. |
-| `path_to_incar` | **required** if enabled | Path to the INCAR file. |
-| `path_to_kpoints` | optional | Path to the KPOINTS file. May be left empty **only** if the INCAR referenced above sets `KSPACING` — the runner reads the INCAR to check. If neither is present, the run fails before any files are written. |
-| `path_to_dft_job` | **required** if enabled | Path to the job-submission script (e.g. a SLURM script). Copied and symlinked under its own filename. |
+| `enabled` | `true` | Set to `false` to skip staging. `input_dir` is then not needed. |
+| `input_dir` | **required** if enabled | Folder with the files above. Relative to the working directory. |
 
-All required files are validated to exist **before** any structures are
-written; a missing POTCAR/INCAR/job script (or a missing KPOINTS with no
-KSPACING fallback) aborts the run immediately rather than partway through.
+Each file is copied **once** into the output directory and linked into every
+structure folder. The links are relative, so the output directory can be moved
+or copied to another machine as a whole — but not once it is registered in the
+database (`[database]` below), because the database stores each structure folder
+as an absolute path:
+
+```
+POSCAR_Mg1_migration_dataset/
+├── INCAR, POTCAR, KPOINTS, single_point.job
+└── <structure>/
+    ├── POSCAR
+    ├── <structure>.json
+    └── INCAR, POTCAR, KPOINTS, single_point.job   -> ../
+```
+
+To start a calculation, submit `single_point.job` from inside its structure
+folder. Missing files abort the run before any structure is written.
+
+### `[database]`
+
+Enters the run into the ML tables (`ml_training_sets`, `ml_training_configuration`,
+schema in `standalone_database/`) once all structures are written: one training
+set for the run, one configuration per structure folder with status `pending`.
+One run is always one new training set.
+
+| Key | Default | Description |
+|---|---|---|
+| `enabled` | `false` | Set to `true` to write to the database. |
+| `db_path` | **required** if enabled | SQLite file. Created from `standalone_database/` if it does not exist. Relative to the working directory. Must be on a file system with working locks across nodes (on JUSTUS 2: `$HOME`). |
+| `set_name` | **required** if enabled | Name of the training set; must not exist in the database yet. |
+| `author` | **required** if enabled | Stored with the training set. |
+| `description` | empty | Optional free text. |
+
+A taken `set_name`, or an output directory that is already registered, aborts
+the run before anything is written. Use a fresh output directory for every run:
+structure folders left over from an earlier run make the registration fail
+(nothing is written). After the run the output directory holds
+`ml_database.json` with the absolute database path and the `MLTrainingSetId`.
+
+**Do not move the output directory after registration.** Each configuration
+stores its folder as an absolute path (`calculation_dir`); the results are found
+by it. Move it before registering, if at all.
+
+An existing output directory can also be entered afterwards:
+
+```bash
+python -m vacancy_generator.ml_database.register <output_dir> \
+    --db-path ml.db --set-name MgSc2Se4_Mg1 --author "Name" [--description "..."]
+```
+
+**Writing the results.** Each job writes its own result right after VASP. The
+`single_point.job` in `[dft_setup] input_dir` must contain these two lines,
+the first one directly after the VASP call:
+
+```bash
+VASP_EXIT=$?   # directly after the VASP call
+python -m vacancy_generator.ml_database.collect_result --vasp-exit $VASP_EXIT
+```
+
+The repo root must be on `PYTHONPATH` in the job (e.g.
+`export PYTHONPATH=/path/to/MLIP-Vacancy-Generator:$PYTHONPATH`), and the Python
+environment needs `pymatgen`, `numpy` and `h5py`. `python_dependencies/` has scripts that create such an
+environment (conda or venv). The command runs in the
+structure folder, finds the database through `../ml_database.json` and stores
+the three energies, forces, stress, convergence, largest force, the compressed
+OUTCAR and the cost. It exits with 1 if it cannot write (e.g. no OUTCAR, folder
+not registered) and with 2 if the calculation failed (VASP exit not 0, SCF not
+converged, energies or forces missing, POSCAR changed since registration), so
+dependent jobs with `afterok` do not start. If the runner finds no
+`collect_result` in `single_point.job` while `[database]` is enabled, it prints a
+warning.
+
+Every collect replaces the stored result as a whole, so a result can be
+collected again at any time, e.g. after the job's collect failed because the
+database was locked too long:
+
+```bash
+python -m vacancy_generator.ml_database.collect_result --vasp-exit 0 --calc-dir <structure folder>
+```
+
+(`--vasp-exit 0` only states that VASP itself ended normally; the result is still
+`failed` if the OUTCAR shows no converged SCF.)
 
 ---
 
 ## Output file naming
 
-Files follow this pattern:
+Every structure gets its own folder; the folder name is the structure name, and the
+folder holds `POSCAR`, `<name>.json` (its metadata) and the linked DFT inputs
+(`.extxyz` only with `write_extxyz = true`). Names follow this pattern:
 
 ```
-{POSCAR_stem}_{DefectLabel}_c{combo_index}_{family}_p{path_index}_i{image_index}_{sign}.vasp
+{DefectLabel}_base{combo:04d}                                          # unperturbed vacancy structure
+{DefectLabel}_base{combo:04d}_{family}_path{path:04d}_{sign}img{image:03d}            # path image
+{DefectLabel}_base{combo:04d}_{family}_path{path:04d}_{sign}img{image:03d}_seed{seed:03d}  # rattled copy
 ```
 
-Rattled seed copies append `_s{seed_index}` before the extension:
-
-```
-{...}_i{image_index}_{sign}_s{seed_index}.vasp
-```
+e.g. `Mg1_base0001_direct_path0001_pimg003_seed002`.
 
 | Token | Meaning |
 |---|---|
-| `combo_index` | Index of the symmetry-unique vacancy combination (1-based) |
-| `family` | `dir`, `tet`, or `oct` |
-| `path_index` | Index of the source→vacancy assignment (1-based) |
-| `image_index` | Position along the path (0 = start, N−1 = end) |
-| `sign` | `p` for positive saddle direction, `n` for negative |
-| `seed_index` | Rattled copy index (1-based) |
+| `DefectLabel` | what was removed, e.g. `Mg1` = one Mg (a count, not a site number) |
+| `combo` | index of the symmetry-unique vacancy combination (from 1) |
+| `family` | `direct`, `tetrahedral` or `octahedral` |
+| `path` | index of the source→vacancy assignment (from 1, per combination and family) |
+| `sign` | `p` or `m`: side to which the path is bent at the saddle point |
+| `image` | position along the path (0 = start, `path_images` − 1 = end) |
+| `seed` | rattled copy (from 1) |
 
 ---
 

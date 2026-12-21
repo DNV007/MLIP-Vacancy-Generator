@@ -1,0 +1,32 @@
+SCOPE (decided 2026-12-18): This module is standalone. Input comes from files (file_input_package), output goes only to the two ML tables (ml_training_sets, ml_training_configuration), which do not reference any other DFT table (no materials, dft_setups or relaxation keys).
+FUTURE: The module will later be connected to other workflows through a database interface, which then provides the input instead of files. Keep the input side swappable: a database loader only has to return the same SinglePointInputs object that file_input_package returns now (see deliverable 4 in todo/database.md).
+OVERVIEW: this file = scope and status. Details in this folder: database.md (tables, writing results), numerical_core.md (structure generation), next_steps.txt (long-term roadmap).
+
+For now we will start with package file_input_package and migrate to database input later on.
+Deliverables done:
+1. Numerical core works
+2. Directory structure works too
+3. File input works (file_input_package): INCAR, POTCAR, single_point.job and optional KPOINTS are read from input_dir and linked into every structure folder
+
+Deliverables tbd:
+3. Database schema
+5. Database interface for writing of output
+4. Database interface for structure input
+
+---
+Status (as of 2026-12-21)
+
+Working:
+- Structure generation (vacancies, symmetry dedup, migration paths, rattling, distance filter): works, tested. Known bugs in todo/numerical_core.md
+- One folder per structure with POSCAR and a .json metadata file: works, tested
+- File input (input_dir with INCAR, POTCAR, single_point.job, optional KPOINTS), linked into every structure folder: works, tested
+- Reading results (dft_extraction): energy, forces, stress, convergence -> dft_results.csv/.json. Unit-tested, never run on a real vasprun.xml
+- Standalone schema for the two ML tables (standalone_database/), decisions in documentation/database_decisions.md
+- Database writer (vacancy_generator/ml_database/): the generator run registers the set and one row per structure ([database] in the .inp); each job writes its result with collect_result after VASP. Tested with the example OUTCAR, never run on a real job
+
+Still to build (suggested order: high-priority bugs -> 1 -> 2):
+Database: see todo/database.md
+Bugs and missing generator output: see todo/numerical_core.md
+Neither of the two:
+1. Submitting jobs: nothing yet. Run "sbatch single_point.job" in every folder, record each job id, never submit a folder twice. slurm.py (copied from vasp_pipeline) has submit_job and job_status. Check the cluster's job limit (example input gives 1060 structures; batches or job array)
+2. First real test: real INCAR (single point: NSW = 0, IBRION = -1) and job script in input_files (with the collect_result lines from README_inputfile.md), run one job, check the row in the database

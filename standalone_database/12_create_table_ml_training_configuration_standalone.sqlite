@@ -1,0 +1,154 @@
+-- =============================================================================
+-- ML Training Configuration Table
+-- Purpose: Store individual structural configurations belonging to a training
+--          set, including DFT reference data, quality indicators, and metadata
+--          required for MACE fine-tuning workflows.
+--
+-- Standalone version of vasp_database/schema/12_create_table_ml_training_configuration.sql
+-- This file is SQL text, not a binary database. Build a database with:
+--   cat standalone_database/*_standalone.sqlite | sqlite3 <new_database>.db
+-- Decisions and reasons: documentation/database_decisions.md
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS ml_training_configuration (
+    MLTrainingConfigurationId INTEGER PRIMARY KEY,
+
+    -- ---- Links ----
+    MLTrainingSetId INTEGER NOT NULL REFERENCES ml_training_sets(MLTrainingSetId), -- references the specific training set
+    -- The next two are empty in standalone runs, see the note in ml_training_sets.
+    MaterialId INTEGER, -- main database: REFERENCES materials(MaterialId)
+    DFTSetupId INTEGER, -- main database: REFERENCES dft_setups(DFTSetupId)
+
+    -- ---- Chemical/physical data: composition and defect ----
+    cell_formula TEXT,              -- e.g. Mg4Sc8Se16
+    defect_category TEXT,           -- kind of defect including its topology, e.g. 'vacancy_single', 'vacancy_cluster_2', 'interstitial_single'; NULL if no defects
+    defect_site TEXT,               -- species and site of the defect, e.g. 'Mg1', 'Mg2', several joined with '+'; NULL if no defects
+    symmetry_hash TEXT,             -- canonical_hash of the generator: equal for symmetry-equivalent defects; only comparable within the same base structure
+    actual_defect_sites TEXT,       -- JSON list of atom indices that are defective e.g. '[12, 34]', NULL if no defects; indices count from 0 and refer to ml_training_sets.base_structure_hdf5
+
+    -- ---- Chemical/physical data: DFT results (MACE training targets) ----
+    -- The three energies VASP reports; same names as in dft_single_points (main database)
+    free_energy_eV REAL,            -- F (TOTEN); the energy that is consistent with the forces
+    energy_without_entropy_eV REAL, -- energy without the electronic entropy term
+    total_energy_eV REAL,           -- E(sigma->0)
+    forces_eV_per_A BLOB,           -- forces in eV/Angstrom, shape (n_atoms, 3), .npy format, float64; atoms in the same order as in structure_hdf5
+    stress_eV_per_A3 BLOB,          -- stress in eV/Angstrom^3, Voigt notation, shape (6,), .npy format, float64; VASP reports kB, the conversion is not built yet
+
+    -- ---- Structural data ----
+    structure_hdf5 BLOB NOT NULL,   -- full structure stored as HDF5 blob
+    structure_hash TEXT NOT NULL,   -- SHA-256 from vacancy_generator/structure_hash.py, finds exact duplicates at 0.01 Angstrom precision
+    applied_rattling REAL,          -- standard deviation used for rattling in Angstrom, NULL if not rattled
+    applied_strain REAL,            -- strain applied to cell volume, NULL if not strained
+
+    -- ---- Structural data: migration path (all NULL if the structure is not on a path) ----
+    -- One path = same MLTrainingSetId + symmetry_hash + path_family + path_index
+    path_family TEXT CHECK(path_family IS NULL OR path_family IN ('direct', 'tetrahedral', 'octahedral')), -- pocket the path goes through
+    path_index INTEGER,             -- number of the path, counted from 1 per defect and path_family
+    image_index INTEGER,            -- position of the image on the path, counted from 0
+    path_fraction REAL,             -- progress along the path, 0.0 = start, 1.0 = end
+    moving_atoms TEXT,              -- JSON list of the atoms that hop, same order as the vacancies in actual_defect_sites; indices count from 0 and refer to ml_training_sets.base_structure_hdf5
+    saddle_sign INTEGER CHECK(saddle_sign IS NULL OR saddle_sign IN (-1, 1)), -- side to which the path is bent at the saddle point
+
+    -- ---- Structural data: similarity ----
+    soap_descriptor BLOB,           -- stored SOAP descriptor for similarity checking against other configurations
+    min_soap_distance REAL,         -- distance to nearest neighbour in descriptor space within the set
+
+    -- ---- Metadata: identification and generation ----
+    config_index INTEGER,           -- sequential index within the training set, assigned automatically by trigger
+    rattling_seed TEXT,             -- migration images: JSON list [sampling_seed, combo_index, path_index, image_index, seed_index], e.g. '[42, 1, 3, 4, 2]'; NULL if not rattled; format for the seeded/mlip modes is open
+
+    -- ---- Metadata: use in training ----
+    energy_weight REAL DEFAULT 1.0, -- weight for energy loss term
+    forces_weight REAL DEFAULT 1.0, -- weight for forces loss term
+    stress_weight REAL DEFAULT 1.0, -- weight for stress loss term
+    split TEXT DEFAULT NULL CHECK(split IS NULL OR split IN ('train', 'validation', 'test')), -- assigned when set is actually used in training, NULL until then
+    excluded_from_training BOOLEAN DEFAULT FALSE, -- soft-delete flag, excludes without losing the record
+    exclusion_reason TEXT,                        -- reason for exclusion, e.g. 'not converged', 'outlier'
+
+    -- ---- Quality indicators ----
+    converged BOOLEAN,              -- whether the DFT single-point converged
+    max_force_eV_per_A REAL,        -- maximum atomic force magnitude, useful for filtering unconverged or problematic structures
+
+    -- ---- Metadata: calculation ----
+    status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'running', 'completed', 'failed', 'cancelled')), -- current state of the DFT calculation, same values as dft_calculations.status
+    calculation_dir TEXT,           -- absolute path to VASP calculation directory; calculations are not moved afterwards
+    calculated_at TEXT,             -- timestamp when DFT calculation finished
+    outcar_gz BLOB,                 -- gzip-compressed OUTCAR for documentation; all important data parsed into columns above
+    cores INT,                             -- CPU cores used for calculation
+    computational_cost_total_seconds REAL, -- total seconds consumed by this calculation, parsed from OUTCAR
+    computational_cost_cpu_seconds REAL,   -- CPU seconds consumed by this calculation: wall time × cores
+
+    -- ---- Metadata: timestamps and notes ----
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, -- when this row was inserted
+    last_updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    notes TEXT,
+
+    -- Constraints
+    UNIQUE(MLTrainingSetId, config_index) -- ensure unique sequential indexing within each training set
+);
+
+-- =============================================================================
+-- Indices
+-- =============================================================================
+
+-- Find all configurations for a given training set
+CREATE INDEX idx_ml_training_configuration_set
+ON ml_training_configuration(MLTrainingSetId);
+
+-- Filter by calculation status, very common during active workflows
+CREATE INDEX idx_ml_training_configuration_status
+ON ml_training_configuration(status);
+
+-- Filter by convergence for quality control
+CREATE INDEX idx_ml_training_configuration_converged
+ON ml_training_configuration(converged);
+
+-- Filter by split for training/validation/test queries
+CREATE INDEX idx_ml_training_configuration_split
+ON ml_training_configuration(split);
+
+-- Duplicate detection via structure hash
+CREATE INDEX idx_ml_training_configuration_hash
+ON ml_training_configuration(structure_hash);
+
+-- Each calculation can only be entered once (several NULLs are allowed, so always fill calculation_dir)
+CREATE UNIQUE INDEX idx_ml_training_configuration_calculation_dir
+ON ml_training_configuration(calculation_dir);
+
+-- Find all structures of the same defect
+CREATE INDEX idx_ml_training_configuration_defect
+ON ml_training_configuration(defect_category, defect_site, symmetry_hash);
+
+-- =============================================================================
+-- Triggers
+-- =============================================================================
+
+-- Automatically assign config_index as a per-set sequential counter.
+-- Fires after insert so that MLTrainingConfigurationId is already assigned,
+-- allowing the subquery to exclude the new row from the MAX calculation.
+-- COALESCE handles the first configuration in a set: MAX returns NULL on
+-- an empty set, so COALESCE converts that to 0, giving 0 + 1 = 1.
+CREATE TRIGGER assign_config_index
+AFTER INSERT ON ml_training_configuration
+FOR EACH ROW
+WHEN NEW.config_index IS NULL
+BEGIN
+    UPDATE ml_training_configuration
+    SET config_index = (
+        SELECT COALESCE(MAX(config_index), 0) + 1
+        FROM ml_training_configuration
+        WHERE MLTrainingSetId = NEW.MLTrainingSetId
+        AND MLTrainingConfigurationId != NEW.MLTrainingConfigurationId
+    )
+    WHERE MLTrainingConfigurationId = NEW.MLTrainingConfigurationId;
+END;
+
+-- Automatically update last_updated timestamp on any row change
+CREATE TRIGGER update_ml_training_configuration_timestamp
+AFTER UPDATE ON ml_training_configuration
+FOR EACH ROW
+BEGIN
+    UPDATE ml_training_configuration
+    SET last_updated = CURRENT_TIMESTAMP
+    WHERE MLTrainingConfigurationId = NEW.MLTrainingConfigurationId;
+END;

@@ -238,6 +238,53 @@ class TestStructureUtils:
 # recipe
 # ===========================================================================
 
+class TestStructureHash:
+    LATTICE = Lattice.cubic(10.0)
+    COORDS = [[0.0, 0.0, 0.0], [0.5, 0.5, 0.5], [0.25, 0.1, 0.3]]
+
+    def _hash(self, species=("Mg", "Se", "Mg"), coords=None, lattice=None):
+        from vacancy_generator.structure_hash import structure_hash
+        return structure_hash(Structure(lattice or self.LATTICE, species, coords or self.COORDS))
+
+    def test_same_structure_same_hash(self):
+        reference = self._hash()
+        # other atom order
+        assert self._hash(("Mg", "Mg", "Se"), [self.COORDS[i] for i in (2, 0, 1)]) == reference
+        # other periodic image, and noise across the cell boundary
+        assert self._hash(coords=[[1.0, -0.00001, 0.0], [0.5, -0.5, 1.5], self.COORDS[2]]) == reference
+        # rotated cell
+        rotated = Lattice([[0, 10, 0], [0, 0, 10], [10, 0, 0]])
+        assert self._hash(lattice=rotated) == reference
+
+    def test_rotated_triclinic_cell_same_hash(self):
+        lattice = Lattice.from_parameters(5, 6, 7, 80, 95, 110)
+        c, s = np.cos(0.7), np.sin(0.7)
+        rotated = Lattice(lattice.matrix @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]))
+        assert self._hash(lattice=rotated) == self._hash(lattice=lattice)
+
+    @pytest.mark.parametrize("x", [0.0, 0.125, 0.25, 1 / 3, 0.5, 2 / 3, 0.75, 0.875])
+    @pytest.mark.parametrize("a", [10.0, 11.10, 11.11, 4.125])
+    def test_noise_on_symmetric_positions_same_hash(self, x, a):
+        hashes = {
+            self._hash(coords=[[x + noise, 0.0, 0.0], *self.COORDS[1:]],
+                       lattice=Lattice.cubic(a + noise))
+            for noise in (-1e-9, 0.0, 1e-9)
+        }
+        assert len(hashes) == 1
+
+    def test_partial_occupancy_raises(self):
+        with pytest.raises(ValueError, match="fully occupied"):
+            self._hash(({"Mg": 0.5, "Sc": 0.5}, "Se", "Mg"))
+
+    def test_different_structure_different_hash(self):
+        reference = self._hash()
+        assert self._hash(("Se", "Mg", "Mg")) != reference  # elements swapped
+        assert self._hash(coords=[[0.002, 0.0, 0.0], *self.COORDS[1:]]) != reference  # 0.02 Å
+        assert self._hash(("Mg", "S", "Mg")) != reference
+        assert self._hash(lattice=Lattice.cubic(10.05)) != reference
+        assert self._hash(lattice=Lattice.from_parameters(10, 10, 10, 90, 90, 91)) != reference
+
+
 class TestRecipe:
     def test_parse_single_species(self, poscar_structure):
         from vacancy_generator.recipe import parse_removal_recipe
@@ -757,90 +804,102 @@ class TestConfig:
         config = MigrationRunConfig.from_inp_file(path)
         assert config.dft_setup is None
 
-    def test_dft_setup_missing_required_key_raises(self, tmp_path):
+    @pytest.mark.parametrize("line, message", [
+        ("enabled = true", "input_dir"),
+        ("path_to_potcar = POTCAR", "path_to_potcar"),
+    ])
+    def test_dft_setup_invalid_keys_raise(self, tmp_path, line, message):
         from vacancy_generator.config import MigrationRunConfig
-        body = (
-            "[defect]\nrecipe = Mg:1\n\n"
-            "[dft_setup]\nenabled = true\npath_to_potcar = POTCAR\n"
+        path = self._write_inp(
+            tmp_path, f"[defect]\nrecipe = Mg:1\n[dft_setup]\n{line}\n"
         )
-        path = self._write_inp(tmp_path, body)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=message):
             MigrationRunConfig.from_inp_file(path)
 
-    def test_dft_setup_kpoints_optional_at_parse_time(self, tmp_path):
+    def test_dft_setup_reads_input_dir(self, tmp_path):
         from vacancy_generator.config import MigrationRunConfig
-        body = (
-            "[defect]\nrecipe = Mg:1\n\n"
-            "[dft_setup]\n"
-            "path_to_potcar = POTCAR\n"
-            "path_to_incar = INCAR\n"
-            "path_to_dft_job = job.slurm\n"
+        path = self._write_inp(
+            tmp_path, "[defect]\nrecipe = Mg:1\n[dft_setup]\ninput_dir = ./inputs  # x\n"
         )
-        path = self._write_inp(tmp_path, body)
         config = MigrationRunConfig.from_inp_file(path)
         assert config.dft_setup is not None
-        assert config.dft_setup.kpoints is None
+        assert config.dft_setup.input_dir == "./inputs"
 
-    def test_dft_setup_validate_missing_file_raises(self, tmp_path):
-        from vacancy_generator.config import DftSetup
-        setup = DftSetup(
-            potcar=str(tmp_path / "POTCAR"),
-            incar=str(tmp_path / "INCAR"),
-            dft_job=str(tmp_path / "job.slurm"),
+
+# ===========================================================================
+# Single-point inputs (file_input_package + staging)
+# ===========================================================================
+
+class TestSinglePointInputs:
+    @staticmethod
+    def _input_dir(tmp_path, **overrides):
+        """Write an input folder; pass ``NAME=None`` to leave a file out."""
+        files = {"INCAR": "ENCUT = 520\n", "POTCAR": "potcar", "KPOINTS": "mesh",
+                 "single_point.job": "#!/bin/bash\n", **overrides}
+        folder = tmp_path / "inputs"
+        folder.mkdir()
+        for name, content in files.items():
+            if content is not None:
+                (folder / name).write_text(content)
+        return folder
+
+    def test_not_a_folder_raises(self, tmp_path):
+        from vacancy_generator.file_input_package import load_single_point_inputs
+        with pytest.raises(NotADirectoryError):
+            load_single_point_inputs(str(tmp_path / "nope"))
+
+    def test_lists_all_missing_files(self, tmp_path):
+        from vacancy_generator.file_input_package import load_single_point_inputs
+        folder = self._input_dir(tmp_path, POTCAR=None, **{"single_point.job": None})
+        with pytest.raises(FileNotFoundError, match=r"POTCAR, single_point\.job"):
+            load_single_point_inputs(str(folder))
+
+    def test_kpoints_optional_with_kspacing(self, tmp_path):
+        from vacancy_generator.file_input_package import load_single_point_inputs
+        folder = self._input_dir(tmp_path, KPOINTS=None, INCAR="KSPACING = 0.2\n")
+        inputs = load_single_point_inputs(str(folder))
+        assert "KPOINTS" not in inputs.files()
+
+    @pytest.mark.parametrize("incar", ["ENCUT = 520\n", "# KSPACING = 0.2\n"])
+    def test_no_kpoints_no_kspacing_raises(self, tmp_path, incar):
+        from vacancy_generator.file_input_package import load_single_point_inputs
+        folder = self._input_dir(tmp_path, KPOINTS=None, INCAR=incar)
+        with pytest.raises(ValueError, match="KSPACING"):
+            load_single_point_inputs(str(folder))
+
+    @staticmethod
+    def _run(tmp_path, input_dir):
+        from vacancy_generator.migration_runner import run_migration_from_config
+        poscar = pathlib.Path(__file__).parent.parent / "vacancy_generator" / "POSCAR"
+        out = tmp_path / "out"
+        inp = tmp_path / "run.inp"
+        inp.write_text(
+            f"[structure]\nposcar_file = {poscar}\n[defect]\nrecipe = Mg:1\n"
+            "[migration]\ntarget_family = direct\nmax_assignments = 1\n"
+            "path_images = 3\nseeds_per_image = 1\n"
+            f"[output]\noutput_dir = {out}\n[dft_setup]\ninput_dir = {input_dir}\n"
         )
+        run_migration_from_config(str(inp))
+        return out
+
+    def test_runner_links_inputs_into_every_structure_folder(self, tmp_path):
+        out = self._run(tmp_path, self._input_dir(tmp_path))
+        # The links must survive moving the whole output tree.
+        moved = tmp_path / "moved"
+        out.rename(moved)
+        folders = [p for p in moved.iterdir() if p.is_dir()]
+        assert folders
+        for folder in folders:
+            assert (folder / "POSCAR").is_file()
+            for name in ("INCAR", "POTCAR", "KPOINTS", "single_point.job"):
+                assert (folder / name).is_symlink()
+                assert os.readlink(folder / name) == f"../{name}"
+                assert (folder / name).read_bytes() == (tmp_path / "inputs" / name).read_bytes()
+
+    def test_runner_writes_nothing_if_inputs_missing(self, tmp_path):
         with pytest.raises(FileNotFoundError):
-            setup.validate()
-
-    def test_dft_setup_validate_kspacing_fallback(self, tmp_path):
-        from vacancy_generator.config import DftSetup
-        potcar = tmp_path / "POTCAR"
-        incar = tmp_path / "INCAR"
-        job = tmp_path / "job.slurm"
-        potcar.write_text("dummy")
-        incar.write_text("ENCUT = 500\nKSPACING = 0.3\n")
-        job.write_text("#!/bin/bash\n")
-        setup = DftSetup(potcar=str(potcar), incar=str(incar), dft_job=str(job))
-        setup.validate()  # should not raise
-
-    def test_dft_setup_validate_no_kpoints_no_kspacing_raises(self, tmp_path):
-        from vacancy_generator.config import DftSetup
-        potcar = tmp_path / "POTCAR"
-        incar = tmp_path / "INCAR"
-        job = tmp_path / "job.slurm"
-        potcar.write_text("dummy")
-        incar.write_text("ENCUT = 500\n")
-        job.write_text("#!/bin/bash\n")
-        setup = DftSetup(potcar=str(potcar), incar=str(incar), dft_job=str(job))
-        with pytest.raises(ValueError):
-            setup.validate()
-
-    def test_dft_setup_stage_copies_and_symlinks(self, tmp_path):
-        from vacancy_generator.config import DftSetup
-        src_dir = tmp_path / "src"
-        src_dir.mkdir()
-        potcar = src_dir / "POTCAR"
-        incar = src_dir / "INCAR"
-        kpoints = src_dir / "KPOINTS"
-        job = src_dir / "job.slurm"
-        for f in (potcar, incar, kpoints, job):
-            f.write_text("dummy")
-
-        output_dir = tmp_path / "out"
-        output_dir.mkdir()
-        struct_dir = output_dir / "structure_0001"
-        struct_dir.mkdir()
-
-        setup = DftSetup(
-            potcar=str(potcar), incar=str(incar),
-            dft_job=str(job), kpoints=str(kpoints),
-        )
-        setup.stage(str(output_dir))
-
-        for name in ("POTCAR", "INCAR", "KPOINTS", "job.slurm"):
-            assert (output_dir / name).is_file()
-            link = struct_dir / name
-            assert link.is_symlink()
-            assert os.path.realpath(str(link)) == os.path.realpath(str(output_dir / name))
+            self._run(tmp_path, self._input_dir(tmp_path, INCAR=None))
+        assert not (tmp_path / "out").exists()
 
 
 # ===========================================================================

@@ -1,0 +1,26 @@
+#VASP INCAR file#
+SYSTEM    = Mg
+ALGO      = Normal
+EDIFF     = 1e-6
+EDIFFG    = -1e-2
+GGA=PS
+ENCUT =  490.0
+IBRION = -1
+ICHARG = 1
+ISIF      = 3
+ISMEAR = 0
+SIGMA = 5E-2
+ISPIN     = 1
+LMAXMIX   = 4
+LORBIT    = 11
+LREAL     = False
+LWAVE     = False ! use in further calcs, can speed up things
+LCHARG    = False ! use in further calcs, can speed up things (e.g. MD)
+NELM      = 200
+NSW       = 0 
+PREC      = Accurate
+NELMIN=5
+
+NEDOS = 3000
+EMIN = -15
+EMAX = 15

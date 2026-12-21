@@ -18,10 +18,12 @@ from typing import Tuple
 from pymatgen.core import Structure
 
 from .config import MigrationRunConfig
+from .file_input_package import load_single_point_inputs
 from .io import (
     ensure_directory,
     save_json,
     save_metadata_csv,
+    write_poscar,
 )
 from .main import _write_migration_paths
 from .recipe import (
@@ -42,6 +44,10 @@ from .symmetry import (
     keep_only_unique_combinations_by_hash,
 )
 
+# The defect-free working cell (the supercell if one was built). Written into the
+# output directory itself, not a subfolder, so it is never taken for a structure.
+BASE_STRUCTURE_FILE = "base_structure.vasp"
+
 
 # ---------------------------------------------------------------------------
 # Main runner
@@ -50,8 +56,26 @@ from .symmetry import (
 def run_migration_from_config(config_path: str) -> None:
     """Run the migration-path pipeline using parameters from *config_path*."""
     run_config = MigrationRunConfig.from_inp_file(config_path)
+    # Loaded before anything is written, so missing files abort the run early.
+    single_point_inputs = None
     if run_config.dft_setup is not None:
-        run_config.dft_setup.validate()
+        single_point_inputs = load_single_point_inputs(run_config.dft_setup.input_dir)
+    database = run_config.database
+    if database is not None:
+        # Imported only here: the database part needs h5py, the generator does not.
+        from .ml_database.register import check_set_name_available
+
+        # A taken set name aborts the run before anything is written.
+        check_set_name_available(database.db_path, database.set_name)
+        if single_point_inputs is not None and b"collect_result" not in single_point_inputs.job:
+            print(
+                "WARNING: [database] is enabled, but single_point.job does not call "
+                "collect_result, so no results will reach the database. Add after "
+                "the VASP call:\n"
+                "    VASP_EXIT=$?\n"
+                "    python -m vacancy_generator.ml_database.collect_result "
+                "--vasp-exit $VASP_EXIT"
+            )
 
     poscar_file = run_config.poscar_file
     symprec = run_config.symprec
@@ -138,13 +162,23 @@ def run_migration_from_config(config_path: str) -> None:
     # -- Output directory ----------------------------------------------------
     base_name = os.path.splitext(os.path.basename(poscar_file))[0]
     output_dir = output_dir_raw or f"{base_name}_{class_label}_migration_dataset"
+    if database is not None:
+        from .ml_database.register import check_not_registered
+
+        check_not_registered(output_dir)
     ensure_directory(output_dir)
     print(f"Output directory: {output_dir}")
+    write_poscar(working_structure, os.path.join(output_dir, BASE_STRUCTURE_FILE))
 
     # -- Summary skeleton ----------------------------------------------------
     summary: dict = {
         "config_file": os.path.abspath(config_path),
         "input_file": poscar_file,
+        "poscar_file_abs": os.path.abspath(poscar_file),
+        "dft_input_dir": (
+            os.path.abspath(run_config.dft_setup.input_dir)
+            if run_config.dft_setup is not None else None
+        ),
         "supercell_scaling": list(scaling),
         "symprec": symprec,
         "site_match_tolerance": match_tol,
@@ -202,10 +236,10 @@ def run_migration_from_config(config_path: str) -> None:
         rattle_all=rattle_all,
     )
 
-    # -- Stage shared DFT reference files -------------------------------------
-    if run_config.dft_setup is not None:
-        print("\nStaging DFT reference files …")
-        run_config.dft_setup.stage(output_dir)
+    # -- Stage shared single-point inputs --------------------------------------
+    if single_point_inputs is not None:
+        print("\nStaging single-point inputs …")
+        single_point_inputs.stage(output_dir)
         summary["dft_setup_staged"] = True
     else:
         summary["dft_setup_staged"] = False
@@ -227,6 +261,20 @@ def run_migration_from_config(config_path: str) -> None:
     print(f"\nMetadata  : {metadata_csv_path}")
     print(f"Summary   : {summary_json_path}")
     print(f"Report    : {report_json_path}")
+
+    # -- Enter the run into the ML database (last, so it sees the finished tree) --
+    if database is not None:
+        from .ml_database.register import register_output_dir
+
+        set_id = register_output_dir(
+            output_dir,
+            db_path=database.db_path,
+            set_name=database.set_name,
+            author=database.author,
+            description=database.description,
+        )
+        print(f"Database  : {os.path.abspath(database.db_path)} "
+              f"(training set {set_id}, '{database.set_name}')")
 
 
 # ---------------------------------------------------------------------------

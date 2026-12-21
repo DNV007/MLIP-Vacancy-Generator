@@ -12,13 +12,13 @@ near each defect, and interpolated migration/hop-path images between a
 vacancy and a candidate diffusing atom. It writes structure files (`.vasp`,
 optionally `.extxyz`) plus metadata (CSV/JSON) describing every structure it
 produced. The migration runner can also stage shared DFT reference files
-(POTCAR/INCAR/KPOINTS/job script) into the output tree — see `[dft_setup]`
+(POTCAR/INCAR/KPOINTS/`single_point.job`) into the output tree — see `[dft_setup]`
 below — but it does not run DFT calculations itself, and does not generate
 per-structure INCAR/KPOINTS content. Once a user has submitted VASP jobs
 from the staged output tree, `vacancy_generator.dft_extraction` (see below)
 parses the finished `vasprun.xml` results back into a separate results
 table — everything past that (MLIP fitting, benchmarking) is still not
-built (see `next_steps.txt` for the roadmap).
+built (see `todo/next_steps.txt` for the roadmap).
 
 The actual package lives in `vacancy_generator/`; the repo root also has
 older standalone scripts (`generate_vacancy_structures_for_MLIP_datasetv3.py`,
@@ -58,12 +58,17 @@ python tests/simulation.py
 ruff check vacancy_generator/
 ```
 
+Environments: `python_dependencies/create_conda_env.sh` (conda-forge) and
+`python_dependencies/create_venv.sh` (venv + pip) install everything below; both
+hold the same package list, so change them together.
+
 Required packages: `pymatgen`, `numpy`. Optional: `ase` (enables `.extxyz`
-export), `dscribe` (enables SOAP-based diversity pruning). Availability is
+export), `dscribe` (enables SOAP-based diversity pruning), `h5py` (needed only
+by `ml_database/`, i.e. when `[database]` is enabled). Availability is
 probed once in `_compat.py` (`ASE_ADAPTOR_AVAILABLE`, `ASE_IO_AVAILABLE`,
 `DSCRIBE_AVAILABLE`) and checked everywhere else instead of re-importing.
 
-Both `pytest tests/ -q` and `python tests/simulation.py` are green (106 tests
+Both `pytest tests/ -q` and `python tests/simulation.py` are green (377 tests
 pass; all 3 simulation cases complete). If you change the `build_*_record`
 signatures in `io.py` or the `MetadataRecord`/`ComboContext` shape in
 `records.py` again, both test files construct records via
@@ -93,40 +98,28 @@ config file). `main.py`'s interactive prompts have no equivalent of
 `config.py`/`[dft_setup]` — DFT reference-file staging is currently
 `migration_runner`-only.
 
-### `config.py`: typed `.inp` parsing + DFT reference-file staging
+### `config.py`: typed `.inp` parsing
 
-`migration_runner.py` used to parse its `.inp` file into ~30 loose local
-variables inside one function, with validation as scattered inline `if`s.
-That's now `MigrationRunConfig.from_inp_file()` — a frozen dataclass built
-in one place, validated once (`_validate()`), then read as attributes
-everywhere downstream instead of re-threading two dozen locals.
+`MigrationRunConfig.from_inp_file()` turns the `.inp` file into one frozen
+dataclass, range-checked once in `_validate()`. Parsing never touches the files
+the config points to. `[dft_setup]` becomes an `Optional[DftSetup]` holding only
+`input_dir`; it is `None` when the section is absent or `enabled = false`.
 
-- **`[dft_setup]`** (optional; `enabled = true` by default when the section
-  is present) is modeled as a nested `Optional[DftSetup]` — `None` when the
-  section is absent or `enabled = false`, so downstream code only needs one
-  truthy check. `DftSetup` holds `potcar`/`incar`/`dft_job` (required) and
-  `kpoints` (optional — see below).
-- Parsing (`DftSetup.from_config`) and filesystem validation
-  (`DftSetup.validate`) are deliberately separate: parsing never touches
-  disk, so `MigrationRunConfig` stays constructible/testable without a
-  populated directory. `migration_runner.run_migration_from_config` calls
-  `.validate()` explicitly, before loading the structure or writing
-  anything, so a missing/misconfigured DFT file aborts the run before any
-  output exists.
-- **KPOINTS/KSPACING fallback**: `path_to_kpoints` may be omitted only if
-  the referenced INCAR contains a `KSPACING` line (checked by regex against
-  the INCAR's raw text in `validate()`); otherwise validation raises.
-- **`DftSetup.stage(output_dir)`** copies each configured file into
-  `output_dir` **once**, under its VASP-mandated name (`POTCAR`, `INCAR`,
-  `KPOINTS`) regardless of the source filename (e.g. `INCAR_MgSc2Se4` is
-  copied to `output_dir/INCAR`) — the job script is the one exception and
-  keeps its original basename, since VASP has no fixed naming convention
-  for a submission script. It then walks every existing per-structure
-  subfolder directly under `output_dir` (created earlier by
-  `_write_structure_to_subfolder` in `main.py`) and adds a **relative**
-  symlink (`../POTCAR`, not an absolute path) to each staged file, so the
-  whole output tree keeps working after being moved/copied/rsynced
-  elsewhere (e.g. to an HPC cluster).
+### Single-point inputs: `file_input_package/` + `single_point_inputs.py`
+
+The shared VASP inputs come from a folder for now and from the database later
+(see `todo/TODO.txt`), so source and staging are separate:
+
+- **`single_point_inputs.SinglePointInputs`** holds file *contents* (INCAR,
+  POTCAR, `single_point.job`, optional KPOINTS), not paths. It requires a
+  `KSPACING` line in the INCAR if there is no KPOINTS. `stage(output_dir)` writes
+  each file once into `output_dir` and adds a **relative** symlink (`../INCAR`) to
+  every structure subfolder, so the output tree can be moved or copied.
+- **`file_input_package.load_single_point_inputs(input_dir)`** builds that object
+  from a folder with exactly those file names. A database loader should return
+  the same object; only the one call in `migration_runner.py` then changes.
+- The runner loads the inputs before writing anything, so missing files abort
+  the run without leaving output behind.
 
 ### `dft_extraction/`: harvesting finished VASP results
 
@@ -197,6 +190,34 @@ treated as failed calculations.
   in `extract_one` — a failure at either step downgrades the row to
   `status="unparsable"` with an `error` message rather than raising, keeping
   `extract_all`'s contract that one bad structure never aborts the whole run.
+
+### `ml_database/`: writing the two ML tables (SQLite)
+
+Writes generator output and DFT results into `ml_training_sets` and
+`ml_training_configuration` (schema: `standalone_database/`, decisions:
+`documentation/database_decisions.md`, "Writing the database").
+
+- **Copied, not imported, from vasp_pipeline** (`../convergence_calcs/vasp_workflow_refactor`):
+  `outcar.py`, `cost.py`, `slurm.py`, `vasp_version.py`, `logging_setup.py` and the
+  connection part of `db_interface.py` (`_connect`, `_transaction`, `read_only`). Each
+  has a header naming its origin and changes. Keep them close to the originals; this
+  module is to be merged into that pipeline, where the copies become imports.
+- **All SQL in `db_interface.py`**, typed frozen dataclasses, one transaction per write
+  (`BEGIN IMMEDIATE`, rollback journal, 60 s busy timeout, foreign keys on).
+- **Rows are created at generation time**: with `[database]` in the `.inp`,
+  `migration_runner` checks the `set_name` before writing anything, then
+  `register.register_output_dir` writes the set plus one `pending` row per structure in
+  one transaction and leaves `<output_dir>/ml_database.json` (db path + set id). The
+  runner always writes the defect-free cell to `<output_dir>/base_structure.vasp`.
+- **Each job writes its own result**: `single_point.job` runs
+  `python -m vacancy_generator.ml_database.collect_result --vasp-exit $VASP_EXIT` after
+  VASP; it finds the row by the resolved `calculation_dir` and parses the OUTCAR
+  (energies, forces, stress, SCF, cost, gzipped OUTCAR). Exit 1 on errors, 2 if not
+  `completed`, as in vasp_pipeline.
+- `arrays.py`: stress kB -> eV/Å^3 in the ASE convention, `.npy` float64 blobs, and the
+  (provisional) HDF5 structure layout. Atom order is never changed.
+- `dft_extraction/` (pymatgen, CSV/JSON) predates this and overlaps with it; whether
+  to keep it is open (`todo/database.md`).
 
 ### Generation pipeline (conceptual flow)
 
@@ -271,13 +292,17 @@ new record type:
 `_write_migration_paths`) build one `ComboContext` per vacancy combination
 and pass it into every builder call for that iteration.
 
-Known deferred cleanups are tracked in `minor_fixables.md` at the repo root
-— check it before doing a broader refactor pass in this area, since it may
-already list the issue.
+Open work is tracked in `todo/`: `TODO.txt` (scope and status), `numerical_core.md`
+(structure-generation bugs by priority, deferred cleanups), `database.md` (ML tables,
+writing results). Check `numerical_core.md` before a broader refactor pass in this
+area, since it may already list the issue. Database decisions and their reasons are in
+`documentation/database_decisions.md`.
+`README.md` is the user-facing overview (install, workflow, layout); the guide to
+the old v3 script is kept in `documentation/legacy_v3_script_guide.md`.
 
 ### Where things are heading
 
-`next_steps.txt` documents the intended larger pipeline (this generator is
+`todo/next_steps.txt` documents the intended larger pipeline (this generator is
 step 1 of 5). DFT calculation setup (POTCAR/INCAR/KPOINTS/SLURM staging,
 `[dft_setup]`) and a first cut of data extraction (`dft_extraction/`, above)
 are now built; isolated-atom reference energies, MLIP generation, and

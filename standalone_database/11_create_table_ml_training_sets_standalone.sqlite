@@ -1,0 +1,120 @@
+-- =============================================================================
+-- ML Training Sets Table
+-- Purpose: Define and track training dataset generation campaigns
+-- Each row represents a collection of structures generated with specific parameters
+-- One training set = one generator run
+--
+-- Standalone version of vasp_database/schema/11_create_table_ml_training_sets.sql
+-- This file is SQL text, not a binary database. Build a database with:
+--   cat standalone_database/*_standalone.sqlite | sqlite3 <new_database>.db
+-- Decisions and reasons: documentation/database_decisions.md
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS ml_training_sets (
+    MLTrainingSetId INTEGER PRIMARY KEY,
+
+    -- ---- Links to the main database ----
+    -- Empty in standalone runs, filled once the database interface provides the input.
+    -- No REFERENCES clause: the parent tables don't exist here, and with foreign_keys = ON
+    -- SQLite then rejects every insert, even with an empty key. Restore it when the tables are integrated.
+    MaterialId INTEGER, -- main database: REFERENCES materials(MaterialId)
+    DFTSetupId INTEGER, -- main database: REFERENCES dft_setups(DFTSetupId)
+
+    -- ---- Metadata: identification and input ----
+    set_name TEXT NOT NULL UNIQUE, -- name of the training set, e.g. 'MgSc2Se2_vacancy'
+    description TEXT, -- generic description of the data/purpose
+
+    dft_input_dir TEXT, -- absolute path to the folder with INCAR, POTCAR, (KPOINTS) and single_point.job; records the DFT settings while DFTSetupId is empty
+
+    -- ---- Structural data ----
+    base_structure_source TEXT, -- where the unit cell comes from; standalone: absolute path of the input structure file
+    base_structure_hdf5 BLOB NOT NULL, -- as hdf5, the defect-free cell the structures were actually generated from (the supercell if one was built), NOT the unit cell; all atom indices in ml_training_configuration refer to it
+
+    -- ---- Chemical/physical data: defects ----
+    defect_study BOOLEAN NOT NULL, -- if the data set studies defects, should not be mixed with calculations without defects
+    defect_type TEXT, -- e.g. vacancy, interstitial
+    defect_species TEXT, -- which atom(s) is the defect
+    target_defect_concentration REAL, -- how many atoms are defective, e.g. 1 interstitial/vacancy defect per 8 possible defect sites
+
+    -- ---- Metadata: structure generation ----
+    generation_method TEXT NOT NULL, -- rattling, md snapshots, whatever is used
+    generation_parameters TEXT, -- parameters that were used as json like seed and so on
+    generation_description TEXT, -- any specific description
+
+    -- ---- Metadata: structural similarity ----
+    similarity_metric TEXT DEFAULT 'soap', -- how structure similarity was determined
+    similarity_threshold REAL, -- metric for similarity, e.g. distance threshold
+    similarity_parameters TEXT, -- json that contains the parameters to setup the similarity determination
+    similarity_description TEXT, -- any specific description
+    
+    -- ---- Metadata: dataset statistics ----
+    target_n_structures INTEGER NOT NULL,  -- How many structures you want to generate
+    actual_n_structures INTEGER DEFAULT 0, -- sum of actually generated/calculated structures
+    n_train INTEGER DEFAULT 0,             -- How many in training split, may be determined after training
+    n_valid INTEGER DEFAULT 0,             -- How many in validation split, may be determined after training
+    n_test INTEGER DEFAULT 0,              -- How many in test split, may be determined after training
+    
+    -- ---- Metadata: status tracking, may not be that important ----
+    status TEXT DEFAULT 'planned' CHECK(status IN ('planned', 'generating', 'calculating', 'completed', 'failed', 'paused')),  -- Current state of this training set
+                                   -- "planned" -> you've defined it but not started
+                                   -- "generating" -> actively creating structures
+                                   -- "calculating" -> structures created, DFT running
+                                   -- "completed" -> all done
+                                   -- "failed" -> something went wrong
+                                   -- "paused" -> temporarily stopped
+
+    -- ---- Quality metrics, may not be that important ----
+    convergence_rate REAL,          -- Fraction of configs that converged (0.0-1.0)
+                                   -- e.g., 0.95 = 95% converged
+    avg_energy_per_atom_eV REAL,   -- Average energy/atom across all configs
+    avg_max_force_eV_per_A REAL,   -- Average of max forces across configs
+    
+    -- ---- Metadata: purpose, cost, author ----
+    purpose TEXT, -- for what purpose it was designed, e.g. fine-tuning, from scratch, active learning
+    intended_model TEXT, -- for what model, e.g. which specific foundation model or self-made
+    computational_cost_seconds INTEGER, -- sum of core time of all calculations in the dataset, seconds/cores * cores
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completed_at TEXT, -- should be finishing time of last calculation
+    last_updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    author TEXT NOT NULL,
+
+    -- Notes
+    notes TEXT
+);
+
+-- indices for common queries
+
+-- Find all sets for a material
+CREATE INDEX idx_ml_training_sets_material 
+ON ml_training_sets(MaterialId);
+
+-- Find sets by status (very common query: "show me running sets")
+CREATE INDEX idx_ml_training_sets_status 
+ON ml_training_sets(status);
+
+-- Find defect-related sets
+CREATE INDEX idx_ml_training_sets_defect 
+ON ml_training_sets(defect_study, defect_type);
+
+-- Find by author, may be interesting in collaborations
+CREATE INDEX idx_ml_training_sets_author 
+ON ml_training_sets(author);
+
+-- triggers to track times
+CREATE TRIGGER update_ml_training_sets_timestamp 
+AFTER UPDATE ON ml_training_sets
+FOR EACH ROW
+BEGIN
+    UPDATE ml_training_sets 
+    SET last_updated = CURRENT_TIMESTAMP 
+    WHERE MLTrainingSetId = NEW.MLTrainingSetId;
+END;
+
+-- If contains defect the defect type has to be defined!
+CREATE TRIGGER check_defect_consistency
+BEFORE INSERT ON ml_training_sets
+FOR EACH ROW
+WHEN (NEW.defect_study = TRUE AND NEW.defect_type IS NULL)
+BEGIN
+    SELECT RAISE(ABORT, 'defect_type must be specified when defect_study is TRUE!');
+END;

@@ -71,8 +71,8 @@ i.e. the supercell if one was built.
   absolute path of the file), later by the foreign keys.
 
 ### The DFT settings are recorded as a path (9)
-New column `dft_input_dir`: absolute path to the folder with INCAR, POTCAR, KPOINTS
-and `single_point.job`.
+New column `dft_input_dir`: absolute path to the folder with INCAR, POTCAR and KPOINTS (`single_point.job` until
+2026-12-22; the job script is now generated, see "Submitting the calculations").
 
 - Reason: enough for the MVP. Integration into the relaxation pipeline follows once
   the MVP works, then `DFTSetupId` takes over.
@@ -182,11 +182,12 @@ Keep the new code close to vasp_pipeline's patterns for the same reason: all SQL
 ### Each job writes its own result, right after VASP
 As in vasp_pipeline: `single_point.job` runs
 `python -m vacancy_generator.ml_database.collect_result --vasp-exit $VASP_EXIT` after VASP.
-It finds the database through `ml_database.json` in the output folder and its row through
-the unique `calculation_dir`. Reasons: `calculated_at` is the real finish time, and
+It finds its row through the unique `calculation_dir`; since the job script is generated
+(2026-12-22) it also gets `--db-path` directly. Reasons: `calculated_at` is the real finish time, and
 there's no extra step to forget. Many jobs writing at once is safe with vasp_pipeline's
 connection settings (rollback journal instead of WAL, 60 s busy timeout, foreign keys on).
-`ml_database.json` keeps the shared job script free of a hard-coded database path.
+(`ml_database.json` was meant to keep a shared, hand-written job script free of the
+database path; with generated scripts that reason is gone, the file stays for other tools.)
 
 ### Rows are created by the generator run
 With `[database]` in the `.inp`, the run checks first that `set_name` is free (so a clash
@@ -223,3 +224,94 @@ A rerun overwrites all result columns; a missing OUTCAR clears them and sets `fa
 collect also checks that the folder's POSCAR still has the registered `structure_hash`.
 Any unexpected error after the row is found sets it to `failed` and logs the command to
 collect again. The output tree must not be moved after registration (absolute paths).
+
+## Checking the DFT inputs (2026-12-22)
+
+### Check, don't reorder
+The POTCAR comes from the same folder as the input structure and is only linked into the
+calculation folders; the generator keeps the atom order. So the element order is checked
+(input structure before writing, every written POSCAR before staging), never changed. A
+mismatch is a problem of the inputs and has to be fixed outside this module.
+
+### A failed check means no calculation
+Problems are collected into one error; the run stops with exit code 1. Before writing:
+no output folder. After writing: nothing staged or registered. Stricter than
+vasp_pipeline's precheck where that would otherwise let a wrong calculation run:
+a POTCAR without element headers and too many MAGMOM values are errors (VASP ignores
+extra values at the end, so moments after a removed atom shift silently).
+
+### Rules
+POTCAR order; MAGMOM count = atoms of the vacancy cells (ISPIN = 2 / non-collinear);
+no NELECT; fresh start (ISTART 0, ICHARG unset/0/2, no non-self-consistent run);
+NSW = 0 and IBRION = -1 if set; ISIF = 0 only a warning (no stress, MACE can train
+without); duplicate tags rejected; LDAUL/U/J one value per POTCAR block; numbers and
+logicals read from the first token. Code copied from vasp_pipeline (`vasp_files.py`)
+and adapted (`dft_input_check.py`).
+
+### A run with DFT inputs or database needs a fresh output folder
+Leftovers of an earlier run (structure folders, staged INCAR/POTCAR/KPOINTS/job script)
+would be checked, staged or submitted together with the new ones.
+
+## Submitting the calculations (2026-12-22)
+
+### Adapted from vasp_pipeline's single point
+`python -m vacancy_generator.ml_database.submit <run.inp>` follows
+`single_point/run_single_point.py`: the job script is generated per structure from a
+template (`[slurm]` keys named as in vasp_pipeline's `pipeline.inp`), each row gets an
+action (submit / skip / wait / rerun) from its status and SLURM, and the SLURM job id is
+stored (`slurm_job_id`, `submitted_at`). Reason: the module is merged into that pipeline
+later. `single_point.job` is therefore no longer an input file.
+
+### The submit input requires the database
+It reads the generator's `.inp`; `[database]` (`db_path`, `set_name`) is required.
+
+### Deviations from vasp_pipeline, and why
+- Failed / cancelled calculations are resubmitted only with `--rerun-failed`: an
+  unconverged SCF usually fails again.
+- Each job is submitted on hold, recorded in the database, then released. A failed
+  submission never touches the old result, and a job lost between sbatch and the database
+  write is found by its unique name (`vasp_sp_s<set>_c<config>`) and recorded next time.
+- One submit call at a time (lock file next to the database).
+- A job that ended without a result but left a finished OUTCAR is collected, not
+  resubmitted (resubmitting would delete the finished output).
+- `running` is set by the submit command from squeue, not by the job.
+- The environment check runs the job's own setup (module purge/load, venv) and imports
+  `collect_result`, so a job can't fail only after VASP has run.
+
+### No migration for databases from before this change
+No real data exists yet; an older database is reported as outdated and has to be built
+anew.
+
+## Individual jobs, no job arrays (2026-12-23)
+
+### Cluster limits (JUSTUS 2, checked 2026-12-23)
+| Limit | Value | Command |
+|---|---|---|
+| Jobs submitted per user (QOS `normal`, `admin`) | none | `sacctmgr show qos format=name,maxsubmitjobsperuser,maxjobsperuser` |
+| Jobs running per user (QOS) | none | same |
+| Jobs held by the scheduler (`MaxJobCount`) | 60000 | `scontrol show config \| grep -iE 'MaxArraySize\|MaxJobCount'` |
+| Tasks per job array (`MaxArraySize`) | 1001 | same |
+| Limits per user account (association) | not checked yet | `sacctmgr show assoc where user=$USER format=account,user,maxsubmit,maxjobs,grptres` |
+
+### Decision
+One SLURM job per structure, as in vasp_pipeline. Reasons: no per-user limit, and the
+example needs 349 jobs (1060 with all path families) of roughly half an hour each
+(`example_files/4x4x4`: 1641 s on 24 cores for the 56-atom cell), far below
+`MaxJobCount`. An array would not lower the per-user count anyway (each task counts as a
+job on most clusters), is limited to 1001 tasks, and would need `<array>_<task>` ids, a
+task-to-folder list and new status/resubmit logic that vasp_pipeline doesn't have.
+Arrays become worth it only for thousands of short jobs or when a cluster asks for them.
+
+### `--max-jobs N` keeps at most N jobs of the set in the queue
+Optional (default: submit everything). Each call submits only as many as are needed to
+bring the set's queued + running jobs up to N, so repeated calls (by hand or cron) work
+like an array's `%N` throttle. Use: first tests (`--max-jobs 1`), fair share, courtesy
+to other users.
+
+## Testing the whole pipeline without a cluster (2026-12-23)
+`tests/pipeline_simulation.py` runs generation, registration, submission and collection
+with the real inputs of `example_files/4x4x4` (INCAR with `ICHARG = 2`) on a fake cluster
+(fake sbatch/squeue/sacct/scontrol/module and a fake VASP that writes a 55-atom OUTCAR
+from the real one). Reason: everything except SLURM itself and VASP can be checked before
+the first real job, including reruns, the lock and the job limit. Not covered: whether
+`module` works inside a real batch job, and real run times.

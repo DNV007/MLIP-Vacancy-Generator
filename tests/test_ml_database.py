@@ -53,6 +53,11 @@ from vacancy_generator.structure_hash import structure_hash
 REPO = Path(__file__).resolve().parent.parent
 POSCAR_PATH = REPO / "vacancy_generator" / "POSCAR"
 INPUT_DIR = REPO / "input_files"
+# input_files/POTCAR is a dummy without headers, which the DFT input check rejects:
+# the runner tests use a copy of input_files/ with this POTCAR (Mg Sc Se, as POSCAR).
+FAKE_POTCAR = "".join(
+    f"  PAW_PBE {el} 01Jan2000\n   VRHFIN ={el}: s p\n   TITEL  = PAW_PBE {el} 01Jan2000\n"
+    for el in ("Mg_pv", "Sc_sv", "Se"))
 OUTCAR_EXAMPLE = REPO / "example_files" / "OUTCAR_example"
 
 
@@ -336,7 +341,15 @@ class TestConfig:
 # register: a real (small) generated tree
 # ---------------------------------------------------------------------------
 
-def _runner_inp(path: Path, output_dir: Path, db_path: Path, set_name: str) -> Path:
+def _input_copy(dest: Path) -> Path:
+    """input_files/ copied to dest, with a POTCAR that passes the DFT input check."""
+    shutil.copytree(INPUT_DIR, dest)
+    (dest / "POTCAR").write_text(FAKE_POTCAR, encoding="utf-8")
+    return dest
+
+
+def _runner_inp(path: Path, output_dir: Path, db_path: Path, set_name: str,
+                input_dir: Path) -> Path:
     path.write_text(textwrap.dedent(f"""\
         [structure]
         poscar_file = {POSCAR_PATH}
@@ -352,7 +365,7 @@ def _runner_inp(path: Path, output_dir: Path, db_path: Path, set_name: str) -> P
         output_dir = {output_dir}
         [dft_setup]
         enabled = true
-        input_dir = {INPUT_DIR}
+        input_dir = {input_dir}
         [database]
         enabled = true
         db_path = {db_path}
@@ -368,11 +381,13 @@ def generated(tmp_path_factory) -> dict:
     """One small runner run with [database] enabled (creates the database)."""
     base = tmp_path_factory.mktemp("gen")
     out, db_path = base / "out", base / "ml.db"
-    inp = _runner_inp(base / "run.inp", out, db_path, "gen_set")
+    inputs = _input_copy(base / "inputs")
+    inp = _runner_inp(base / "run.inp", out, db_path, "gen_set", inputs)
     stdout = io.StringIO()
     with contextlib.redirect_stdout(stdout):
         run_migration_from_config(str(inp))
-    return {"base": base, "out": out, "db": db_path, "stdout": stdout.getvalue()}
+    return {"base": base, "out": out, "db": db_path, "inputs": inputs,
+            "stdout": stdout.getvalue()}
 
 
 def _unregistered_copy(generated: dict, dest: Path) -> Path:
@@ -392,7 +407,7 @@ class TestRegister:
         assert n > 1
         assert (ts.set_name, ts.author, ts.status) == ("gen_set", "tester", "calculating")
         assert ts.target_n_structures == ts.actual_n_structures == n
-        assert ts.dft_input_dir == str(INPUT_DIR)
+        assert ts.dft_input_dir == str(generated["inputs"])
         assert ts.base_structure_source == str(POSCAR_PATH)
         base = Structure.from_file(str(out / "base_structure.vasp"))
         assert hdf5_bytes_to_structure(ts.base_structure_hdf5) == base
@@ -479,15 +494,20 @@ class TestRegister:
 
     def test_runner_aborts_on_taken_set_name(self, generated):
         out2 = generated["base"] / "out2"
-        inp = _runner_inp(generated["base"] / "run2.inp", out2, generated["db"], "gen_set")
+        inp = _runner_inp(generated["base"] / "run2.inp", out2, generated["db"], "gen_set",
+                          generated["inputs"])
         with pytest.raises(VASPDBError, match="already taken"):
             run_migration_from_config(str(inp))
         assert not out2.exists()
 
-    def test_job_script_warning(self, generated):
-        # input_files/single_point.job is a dummy without collect_result
-        assert "WARNING" in generated["stdout"]
-        assert "collect_result" in generated["stdout"]
+    def test_job_script_in_input_dir_ignored(self, generated):
+        # input_files/ still holds a single_point.job: ignored, neither staged nor linked
+        # (the job script is generated at submission, ml_database.submit)
+        assert "single_point.job" in generated["stdout"]
+        assert "ignored" in generated["stdout"]
+        assert not (generated["out"] / "single_point.job").exists()
+        for sub, _ in find_structure_dirs(generated["out"]):
+            assert not (sub / "single_point.job").exists()
 
     def test_stale_folder_rejected(self, generated, tmp_path: Path):
         copy = _unregistered_copy(generated, tmp_path / "copy")

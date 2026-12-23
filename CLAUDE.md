@@ -12,9 +12,10 @@ near each defect, and interpolated migration/hop-path images between a
 vacancy and a candidate diffusing atom. It writes structure files (`.vasp`,
 optionally `.extxyz`) plus metadata (CSV/JSON) describing every structure it
 produced. The migration runner can also stage shared DFT reference files
-(POTCAR/INCAR/KPOINTS/`single_point.job`) into the output tree — see `[dft_setup]`
-below — but it does not run DFT calculations itself, and does not generate
-per-structure INCAR/KPOINTS content. Once a user has submitted VASP jobs
+(POTCAR/INCAR/KPOINTS) into the output tree — see `[dft_setup]` below — and
+`ml_database.submit` submits one VASP single point per structure to SLURM (job
+script generated from `[slurm]`); it does not generate per-structure INCAR/KPOINTS
+content. Once a user has submitted VASP jobs
 from the staged output tree, `vacancy_generator.dft_extraction` (see below)
 parses the finished `vasprun.xml` results back into a separate results
 table — everything past that (MLIP fitting, benchmarking) is still not
@@ -40,6 +41,10 @@ python -m vacancy_generator
 # Config-file-driven migration-path generation (no prompts, scriptable)
 python -m vacancy_generator.migration_runner generate_migration_images.inp
 
+# Submit the single points of a registered run to SLURM (same .inp; [database] +
+# [slurm] required); --max-jobs N, --rerun-failed, --dry-run
+python -m vacancy_generator.ml_database.submit generate_migration_images.inp
+
 # Harvest finished VASP results (vasprun.xml) from a generation output tree,
 # after the user has run the staged slurm jobs; writes dft_results.csv/.json
 python -m vacancy_generator.dft_extraction.runner <output_dir>
@@ -53,6 +58,12 @@ python3 -m pytest tests/test_vacancy_generator.py::TestIO::test_structure_filena
 # End-to-end smoke test (3 real pipeline runs against vacancy_generator/POSCAR,
 # no pytest/assertions — just exercises unique/seeded/migration modes and prints progress)
 python tests/simulation.py
+
+# Whole standalone pipeline on a fake cluster (real POTCAR/INCAR/KPOINTS from
+# example_files/4x4x4, ICHARG changed to 2; generation, DB, submit rounds, fake VASP,
+# collect_result, checks). ~4.5 min; --full = the example's 349 structures (~16 min),
+# --keep keeps the temp folder
+python tests/pipeline_simulation.py
 
 # Lint (ruff is used in this repo, no committed config — defaults apply)
 ruff check vacancy_generator/
@@ -68,8 +79,8 @@ by `ml_database/`, i.e. when `[database]` is enabled). Availability is
 probed once in `_compat.py` (`ASE_ADAPTOR_AVAILABLE`, `ASE_IO_AVAILABLE`,
 `DSCRIBE_AVAILABLE`) and checked everywhere else instead of re-importing.
 
-Both `pytest tests/ -q` and `python tests/simulation.py` are green (377 tests
-pass; all 3 simulation cases complete). If you change the `build_*_record`
+`pytest tests/ -q`, `python tests/simulation.py` and `python tests/pipeline_simulation.py`
+are green (559 tests pass; all 3 simulation cases complete; all pipeline checks pass). If you change the `build_*_record`
 signatures in `io.py` or the `MetadataRecord`/`ComboContext` shape in
 `records.py` again, both test files construct records via
 `ComboContext(...)` + attribute access (`record.record_type`, not
@@ -104,6 +115,8 @@ config file). `main.py`'s interactive prompts have no equivalent of
 dataclass, range-checked once in `_validate()`. Parsing never touches the files
 the config points to. `[dft_setup]` becomes an `Optional[DftSetup]` holding only
 `input_dir`; it is `None` when the section is absent or `enabled = false`.
+`[slurm]` becomes an `Optional[SlurmSetup]` (keys named as in vasp_pipeline's
+`pipeline.inp`; only `ml_database.submit` reads it, which requires `vasp_module`).
 
 ### Single-point inputs: `file_input_package/` + `single_point_inputs.py`
 
@@ -111,7 +124,9 @@ The shared VASP inputs come from a folder for now and from the database later
 (see `todo/TODO.txt`), so source and staging are separate:
 
 - **`single_point_inputs.SinglePointInputs`** holds file *contents* (INCAR,
-  POTCAR, `single_point.job`, optional KPOINTS), not paths. It requires a
+  POTCAR, optional KPOINTS), not paths. The job script is not an input: `submit`
+  generates it per structure folder; a `single_point.job` in `input_dir` is ignored
+  with a warning. It requires a
   `KSPACING` line in the INCAR if there is no KPOINTS. `stage(output_dir)` writes
   each file once into `output_dir` and adds a **relative** symlink (`../INCAR`) to
   every structure subfolder, so the output tree can be moved or copied.
@@ -120,6 +135,19 @@ The shared VASP inputs come from a folder for now and from the database later
   the same object; only the one call in `migration_runner.py` then changes.
 - The runner loads the inputs before writing anything, so missing files abort
   the run without leaving output behind.
+- **`dft_input_check.py` checks, never fixes** (atoms are not reordered; the POTCAR
+  is only linked). `check_dft_inputs` runs before `ensure_directory` (working
+  structure + recipe), `check_written_structures` after generation and before
+  staging/registration (every folder's `POSCAR`). Rules: POTCAR blocks = species
+  blocks (no headers is an error), MAGMOM count = vacancy-cell atoms (too many is an
+  error too), no duplicate tags, no NELECT, ICHARG only 0/2, no ISTART 1/2/3, NSW 0 /
+  IBRION -1 if set, LDAUL/U/J one value per POTCAR block, readable numbers/logicals
+  (first token). All problems go into one `DftInputError`. With `[dft_setup]` or
+  `[database]` the runner refuses an `output_dir` that already holds structure
+  folders or staged files (`check_output_dir_unused`, `FileExistsError`). `main()`
+  prints these and the input-loading/`.inp` `ValueError`s and exits 1. The parsers it uses are copied from vasp_pipeline into `vasp_files.py`
+  (origin header there). The example `input_files/POTCAR` is a dummy, so the example
+  run stops at this check on purpose; tests write a fake POTCAR with `TITEL` lines.
 
 ### `dft_extraction/`: harvesting finished VASP results
 
@@ -198,8 +226,9 @@ Writes generator output and DFT results into `ml_training_sets` and
 `documentation/database_decisions.md`, "Writing the database").
 
 - **Copied, not imported, from vasp_pipeline** (`../convergence_calcs/vasp_workflow_refactor`):
-  `outcar.py`, `cost.py`, `slurm.py`, `vasp_version.py`, `logging_setup.py` and the
-  connection part of `db_interface.py` (`_connect`, `_transaction`, `read_only`). Each
+  `outcar.py`, `cost.py`, `slurm.py`, `vasp_version.py`, `logging_setup.py`, the
+  environment checks in `precheck.py`, the job template / `_action` in `submit.py` and
+  the connection part of `db_interface.py` (`_connect`, `_transaction`, `read_only`). Each
   has a header naming its origin and changes. Keep them close to the originals; this
   module is to be merged into that pipeline, where the copies become imports.
 - **All SQL in `db_interface.py`**, typed frozen dataclasses, one transaction per write
@@ -209,11 +238,30 @@ Writes generator output and DFT results into `ml_training_sets` and
   `register.register_output_dir` writes the set plus one `pending` row per structure in
   one transaction and leaves `<output_dir>/ml_database.json` (db path + set id). The
   runner always writes the defect-free cell to `<output_dir>/base_structure.vasp`.
-- **Each job writes its own result**: `single_point.job` runs
-  `python -m vacancy_generator.ml_database.collect_result --vasp-exit $VASP_EXIT` after
-  VASP; it finds the row by the resolved `calculation_dir` and parses the OUTCAR
-  (energies, forces, stress, SCF, cost, gzipped OUTCAR). Exit 1 on errors, 2 if not
-  `completed`, as in vasp_pipeline.
+- **Submission** (`submit.py`, adapted from vasp_pipeline's
+  `single_point/run_single_point.py`; env checks in `precheck.py`, copied from its
+  `core/precheck.py`): `python -m vacancy_generator.ml_database.submit <run.inp>` takes
+  a flock on `<db_path>.submit.lock`, finds the set by `set_name`, runs the
+  environment / database / folder checks (the job's python is tested by running the
+  job's real preamble; any error: nothing submitted), lists the user's queue once
+  (`squeue -u`), then goes through the rows in `config_index` order (each re-read)
+  with an `_action` table (completed: skip; job still in SLURM: skip, pending ->
+  running, release if held; job ended + finished OUTCAR: collect in-process; job
+  ended otherwise: resubmit; pending without job: submit; failed/cancelled: only with
+  `--rerun-failed`). A submission is `sbatch --hold` -> ONE transaction
+  (`record_submission(..., reset=rerun)`) -> `scontrol release`; a queued job whose
+  name (`vasp_sp_s<set>_c<config>`) the row does not know is recorded, not
+  resubmitted. `--max-jobs N` caps the set's jobs in SLURM (pending incl. held +
+  running, counted from the squeue snapshot by job id / name): a call submits at most
+  N minus that (reruns count), so repeated / cron calls top the queue up to N.
+  Individual jobs, no job arrays (user decision 2026-12-23; JUSTUS 2 has no per-user
+  QOS job limit, MaxJobCount 60000, MaxArraySize 1001; see README_inputfile.md).
+  `slurm.py` stays verbatim: `--hold`, release and the queue listing live in submit.py.
+- **Each job writes its own result**: the generated `single_point.job` runs
+  `python3 -m vacancy_generator.ml_database.collect_result --calc-dir ... --db-path ...
+  --vasp-exit $VASP_EXIT` after VASP; it finds the row by the resolved
+  `calculation_dir` and parses the OUTCAR (energies, forces, stress, SCF, cost,
+  gzipped OUTCAR). Exit 1 on errors, 2 if not `completed`, as in vasp_pipeline.
 - `arrays.py`: stress kB -> eV/Å^3 in the ASE convention, `.npy` float64 blobs, and the
   (provisional) HDF5 structure layout. Atom order is never changed.
 - `dft_extraction/` (pymatgen, CSV/JSON) predates this and overlaps with it; whether
@@ -292,7 +340,9 @@ new record type:
 `_write_migration_paths`) build one `ComboContext` per vacancy combination
 and pass it into every builder call for that iteration.
 
-Open work is tracked in `todo/`: `TODO.txt` (scope and status), `numerical_core.md`
+Open work is tracked in `todo/`: `MVP.md` (current scope: the standalone module must
+work for the example input; later it becomes a module of vasp_pipeline, so design for
+that; check it before starting new work), `TODO.txt` (scope and status), `numerical_core.md`
 (structure-generation bugs by priority, deferred cleanups), `database.md` (ML tables,
 writing results). Check `numerical_core.md` before a broader refactor pass in this
 area, since it may already list the issue. Database decisions and their reasons are in

@@ -14,6 +14,9 @@ modules can be merged later. Changed against the original:
     check_database probes the tables and columns this code needs instead
   - create_database builds a new file from standalone_database/*_standalone.sqlite
   - _update_status works on ml_training_configuration
+record_submission follows vasp_pipeline's update_calculation_status(...,
+slurm_job_id=...) and, for a rerun, reset_single_point / _reset_calculation in the
+same transaction (one-table layout here).
 At the merge this module's functions move into core/db_interface.py.
 
 Connection contract (as in vasp_pipeline):
@@ -166,6 +169,8 @@ class MLConfiguration:
     structure_hdf5: bytes
     structure_hash: str
     calculated_at: str | None
+    slurm_job_id: int | None = None
+    submitted_at: str | None = None
 
 
 # Result columns of ml_training_configuration, in ConfigurationResult field order
@@ -192,12 +197,17 @@ _TRAINING_SET_SPEC_COLUMNS: tuple[str, ...] = (
     "actual_n_structures", "status", "notes",
 )
 
+# Submission columns (submit.py), added to the schema after the first databases were
+# built; check_database names them when a database lacks them.
+_SUBMISSION_COLUMNS: tuple[str, ...] = ("slurm_job_id", "submitted_at")
+
 # What check_database requires (the union of everything this module reads/writes).
 _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
     "ml_training_sets": frozenset({"MLTrainingSetId", *_TRAINING_SET_SPEC_COLUMNS}),
     "ml_training_configuration": frozenset({
         "MLTrainingConfigurationId", "MLTrainingSetId", "config_index", "calculated_at",
         *_CONFIGURATION_SPEC_COLUMNS, *_CONFIGURATION_RESULT_COLUMNS,
+        *_SUBMISSION_COLUMNS,
     }),
 }
 
@@ -331,9 +341,14 @@ def check_database(db_path: str | Path) -> None:
                 raise VASPDBError(f"Database {db_path} has no table {table}")
             missing = sorted(needed - present)
             if missing:
+                hint = ""
+                if set(missing) & set(_SUBMISSION_COLUMNS):
+                    hint = (" (the database was created before job submission was "
+                            "added; there is no migration)")
                 raise VASPDBError(
-                    f"Table {table} in {db_path} is outdated, missing columns: "
-                    f"{', '.join(missing)} — rebuild it from standalone_database/"
+                    f"Database {db_path} is outdated: table {table} is missing columns: "
+                    f"{', '.join(missing)}{hint} — build a new database from "
+                    "standalone_database/ (a new db_path) and generate the run again"
                 )
         sql = conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' "
@@ -362,19 +377,43 @@ def set_name_exists(db_path: str | Path, set_name: str) -> bool:
         conn.close()
 
 
+_TRAINING_SET_COLUMNS = (
+    "MLTrainingSetId, set_name, author, status, target_n_structures, "
+    "actual_n_structures, dft_input_dir, base_structure_source, base_structure_hdf5"
+)
+
+
 def get_training_set(db_path: str | Path, training_set_id: int) -> MLTrainingSet:
     conn = _connect(db_path)
     try:
         row = conn.execute(
-            "SELECT MLTrainingSetId, set_name, author, status, target_n_structures, "
-            "actual_n_structures, dft_input_dir, base_structure_source, "
-            "base_structure_hdf5 FROM ml_training_sets WHERE MLTrainingSetId = ?",
+            f"SELECT {_TRAINING_SET_COLUMNS} FROM ml_training_sets "
+            "WHERE MLTrainingSetId = ?",
             (training_set_id,),
         ).fetchone()
     finally:
         conn.close()
     if row is None:
         raise TrainingSetNotFoundError(f"Training set {training_set_id} not found")
+    return _training_set_from_row(row)
+
+
+def get_training_set_by_name(db_path: str | Path, set_name: str) -> MLTrainingSet:
+    """The training set called set_name (UNIQUE); TrainingSetNotFoundError if none."""
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            f"SELECT {_TRAINING_SET_COLUMNS} FROM ml_training_sets WHERE set_name = ?",
+            (set_name,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise TrainingSetNotFoundError(f"No training set named {set_name!r} in {db_path}")
+    return _training_set_from_row(row)
+
+
+def _training_set_from_row(row: sqlite3.Row) -> MLTrainingSet:
     return MLTrainingSet(
         training_set_id=row["MLTrainingSetId"], set_name=row["set_name"],
         author=row["author"], status=row["status"],
@@ -477,7 +516,7 @@ def create_training_set_with_configurations(
 
 _CONFIGURATION_COLUMNS = (
     "MLTrainingConfigurationId, MLTrainingSetId, config_index, calculation_dir, "
-    "status, structure_hdf5, structure_hash, calculated_at"
+    "status, structure_hdf5, structure_hash, calculated_at, slurm_job_id, submitted_at"
 )
 
 
@@ -491,7 +530,25 @@ def _configuration_from_row(row: sqlite3.Row) -> MLConfiguration:
         structure_hdf5=row["structure_hdf5"],
         structure_hash=row["structure_hash"],
         calculated_at=row["calculated_at"],
+        slurm_job_id=row["slurm_job_id"],
+        submitted_at=row["submitted_at"],
     )
+
+
+def get_configuration(db_path: str | Path, config_id: int) -> MLConfiguration:
+    """One configuration by id; ConfigurationNotFoundError if there is none."""
+    conn = _connect(db_path)
+    try:
+        row = conn.execute(
+            f"SELECT {_CONFIGURATION_COLUMNS} FROM ml_training_configuration "
+            "WHERE MLTrainingConfigurationId = ?",
+            (config_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise ConfigurationNotFoundError(f"Configuration {config_id} not found")
+    return _configuration_from_row(row)
 
 
 def get_configuration_by_calc_dir(
@@ -624,3 +681,40 @@ def record_configuration_result(
         if result is not None:
             _update_result(conn, config_id, result)
         _update_status(conn, config_id, fields, force=False)
+
+
+# ── Submission (submit.py) ────────────────────────────────────────────────────
+
+def record_submission(
+    db_path: str | Path, config_id: int, slurm_job_id: int, submitted_at: str,
+    *, reset: bool = False,
+) -> None:
+    """
+    Store the SLURM job of a submission in ONE transaction: slurm_job_id,
+    submitted_at and status 'pending' (vasp_pipeline: update_calculation_status(...,
+    'pending', slurm_job_id=...)).
+
+    reset = True (a rerun): first clear the result of the earlier run, as
+    vasp_pipeline's reset_single_point + _reset_calculation: result columns and
+    calculated_at NULL, status 'pending' (forced). Done in the same transaction as the
+    record, so a submission that fails never wipes the old result, and a recorded job
+    never sits next to an old result.
+
+    reset = False: the status goes through the terminal-state guard (not forced as in
+    vasp_pipeline): a terminal status stays, the job id is still stored.
+    """
+    cleared = ", ".join(f"{col} = NULL" for col in _CONFIGURATION_RESULT_COLUMNS)
+    with _transaction(db_path) as conn:
+        _require_configuration(conn, config_id)
+        if reset:
+            conn.execute(
+                f"UPDATE ml_training_configuration SET {cleared}, status = 'pending', "
+                "calculated_at = NULL WHERE MLTrainingConfigurationId = ?",
+                (config_id,),
+            )
+        conn.execute(
+            "UPDATE ml_training_configuration SET slurm_job_id = ?, submitted_at = ? "
+            "WHERE MLTrainingConfigurationId = ?",
+            (slurm_job_id, submitted_at, config_id),
+        )
+        _update_status(conn, config_id, {"status": "pending"}, force=False)

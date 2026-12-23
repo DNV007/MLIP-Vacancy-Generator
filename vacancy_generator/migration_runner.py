@@ -18,6 +18,7 @@ from typing import Tuple
 from pymatgen.core import Structure
 
 from .config import MigrationRunConfig
+from .dft_input_check import DftInputError, check_dft_inputs, check_written_structures
 from .file_input_package import load_single_point_inputs
 from .io import (
     ensure_directory,
@@ -32,6 +33,7 @@ from .recipe import (
     parse_removal_recipe,
 )
 from .reporting import build_dataset_report, describe_output_summary
+from .single_point_inputs import INCAR_NAME, KPOINTS_NAME, POTCAR_NAME
 from .structure_utils import (
     get_species_counts,
     print_equivalent_site_groups,
@@ -47,6 +49,37 @@ from .symmetry import (
 # The defect-free working cell (the supercell if one was built). Written into the
 # output directory itself, not a subfolder, so it is never taken for a structure.
 BASE_STRUCTURE_FILE = "base_structure.vasp"
+
+# Files staging writes into the output directory (single_point_inputs.SinglePointInputs).
+_STAGED_FILES = (INCAR_NAME, POTCAR_NAME, KPOINTS_NAME)
+
+
+def check_output_dir_unused(output_dir: str) -> None:
+    """
+    FileExistsError if *output_dir* already holds structure folders (a subfolder with a
+    POSCAR or <name>.json) or staged DFT files. Used with [dft_setup] or [database]:
+    a leftover folder would be staged, checked or registered with the new run, and a
+    leftover KPOINTS would stay linked although the new inputs have none.
+    """
+    if not os.path.isdir(output_dir):
+        return
+    found = []
+    for entry in sorted(os.listdir(output_dir)):
+        path = os.path.join(output_dir, entry)
+        if os.path.isdir(path) and (
+                os.path.isfile(os.path.join(path, "POSCAR"))
+                or os.path.isfile(os.path.join(path, f"{entry}.json"))):
+            found.append(f"{entry}/")
+        elif entry in _STAGED_FILES and os.path.lexists(path):
+            found.append(entry)
+    if found:
+        shown = ", ".join(found[:5]) + (f", and {len(found) - 5} more" if len(found) > 5
+                                        else "")
+        raise FileExistsError(
+            f"The output directory {output_dir} already holds structure folders or "
+            f"staged DFT files ({shown}). Use a fresh output_dir (or remove the old "
+            "one), so that no leftover is staged, checked or entered in the database."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -67,15 +100,6 @@ def run_migration_from_config(config_path: str) -> None:
 
         # A taken set name aborts the run before anything is written.
         check_set_name_available(database.db_path, database.set_name)
-        if single_point_inputs is not None and b"collect_result" not in single_point_inputs.job:
-            print(
-                "WARNING: [database] is enabled, but single_point.job does not call "
-                "collect_result, so no results will reach the database. Add after "
-                "the VASP call:\n"
-                "    VASP_EXIT=$?\n"
-                "    python -m vacancy_generator.ml_database.collect_result "
-                "--vasp-exit $VASP_EXIT"
-            )
 
     poscar_file = run_config.poscar_file
     symprec = run_config.symprec
@@ -140,6 +164,12 @@ def run_migration_from_config(config_path: str) -> None:
     class_label = defect_class_label(recipe)
     print(f"\nDefect recipe: {recipe}  |  Class label: {class_label}")
 
+    # -- Check of the DFT inputs (before anything is written) -----------------
+    if single_point_inputs is not None:
+        for warning in check_dft_inputs(single_point_inputs, working_structure, recipe):
+            print(f"WARNING: {warning}")
+        print("DFT inputs checked against the structure and the recipe.")
+
     # -- Symmetry and unique combos ------------------------------------------
     print("Building symmetry maps …")
     symmetry_maps = build_parent_symmetry_maps(working_structure, symprec, match_tol)
@@ -162,6 +192,8 @@ def run_migration_from_config(config_path: str) -> None:
     # -- Output directory ----------------------------------------------------
     base_name = os.path.splitext(os.path.basename(poscar_file))[0]
     output_dir = output_dir_raw or f"{base_name}_{class_label}_migration_dataset"
+    if single_point_inputs is not None or database is not None:
+        check_output_dir_unused(output_dir)
     if database is not None:
         from .ml_database.register import check_not_registered
 
@@ -238,6 +270,10 @@ def run_migration_from_config(config_path: str) -> None:
 
     # -- Stage shared single-point inputs --------------------------------------
     if single_point_inputs is not None:
+        # Every written POSCAR, before staging and registration: a failure leaves the
+        # structures for inspection, but nothing that could be submitted.
+        n_checked = check_written_structures(single_point_inputs, output_dir)
+        print(f"\nDFT inputs checked against {n_checked} written POSCAR(s).")
         print("\nStaging single-point inputs …")
         single_point_inputs.stage(output_dir)
         summary["dft_setup_staged"] = True
@@ -285,7 +321,14 @@ def main() -> None:
     if len(sys.argv) != 2:
         print("Usage: python -m vacancy_generator.migration_runner <config.inp>")
         sys.exit(1)
-    run_migration_from_config(sys.argv[1])
+    try:
+        run_migration_from_config(sys.argv[1])
+    except (DftInputError, FileExistsError, FileNotFoundError, NotADirectoryError,
+            ValueError) as exc:
+        # Problems of the inputs (DFT check, reused output_dir, [dft_setup] files,
+        # values in the .inp file): a message, not a traceback.
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -834,8 +834,10 @@ class TestSinglePointInputs:
     @staticmethod
     def _input_dir(tmp_path, **overrides):
         """Write an input folder; pass ``NAME=None`` to leave a file out."""
-        files = {"INCAR": "ENCUT = 520\n", "POTCAR": "potcar", "KPOINTS": "mesh",
-                 "single_point.job": "#!/bin/bash\n", **overrides}
+        # POTCAR headers matching vacancy_generator/POSCAR (Mg Sc Se), for the DFT input check
+        potcar = "".join(f"   TITEL  = PAW_PBE {el} 01Jan2000\n" for el in ("Mg_pv", "Sc_sv", "Se"))
+        files = {"INCAR": "ENCUT = 520\n", "POTCAR": potcar, "KPOINTS": "mesh",
+                 **overrides}
         folder = tmp_path / "inputs"
         folder.mkdir()
         for name, content in files.items():
@@ -850,9 +852,18 @@ class TestSinglePointInputs:
 
     def test_lists_all_missing_files(self, tmp_path):
         from vacancy_generator.file_input_package import load_single_point_inputs
-        folder = self._input_dir(tmp_path, POTCAR=None, **{"single_point.job": None})
-        with pytest.raises(FileNotFoundError, match=r"POTCAR, single_point\.job"):
+        folder = self._input_dir(tmp_path, INCAR=None, POTCAR=None)
+        with pytest.raises(FileNotFoundError, match=r"INCAR, POTCAR"):
             load_single_point_inputs(str(folder))
+
+    def test_job_script_in_input_dir_ignored(self, tmp_path, capsys):
+        # The job script is generated at submission (ml_database.submit) now.
+        from vacancy_generator.file_input_package import load_single_point_inputs
+        folder = self._input_dir(tmp_path, **{"single_point.job": "#!/bin/bash\n"})
+        inputs = load_single_point_inputs(str(folder))
+        assert "single_point.job" not in inputs.files()
+        out = capsys.readouterr().out
+        assert "WARNING" in out and "single_point.job" in out and "ignored" in out
 
     def test_kpoints_optional_with_kspacing(self, tmp_path):
         from vacancy_generator.file_input_package import load_single_point_inputs
@@ -891,7 +902,8 @@ class TestSinglePointInputs:
         assert folders
         for folder in folders:
             assert (folder / "POSCAR").is_file()
-            for name in ("INCAR", "POTCAR", "KPOINTS", "single_point.job"):
+            assert not (folder / "single_point.job").exists()
+            for name in ("INCAR", "POTCAR", "KPOINTS"):
                 assert (folder / name).is_symlink()
                 assert os.readlink(folder / name) == f"../{name}"
                 assert (folder / name).read_bytes() == (tmp_path / "inputs" / name).read_bytes()

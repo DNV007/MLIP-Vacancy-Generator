@@ -157,12 +157,14 @@ generated structure. They come from one folder, `input_dir`:
 | File in `input_dir` | Required | Description |
 |---|---|---|
 | `INCAR` | yes | Single-point settings. |
-| `POTCAR` | yes | Must match the species order of the generated POSCARs. |
-| `single_point.job` | yes | Job script that starts VASP in the current folder. |
+| `POTCAR` | yes | Must match the species order of the input structure (checked, see below). |
 | `KPOINTS` | only without `KSPACING` | May be left out if the INCAR sets `KSPACING`. |
 
 The names must match exactly; other files in the folder are ignored. The parent
-structure is still set by `poscar_file` under `[structure]`.
+structure is still set by `poscar_file` under `[structure]`. The job script is not
+taken from here: the submit command generates `single_point.job` in every structure
+folder (see [Submitting the calculations](#submitting-the-calculations)). A
+`single_point.job` left in `input_dir` is ignored with a warning.
 
 | Key | Default | Description |
 |---|---|---|
@@ -177,15 +179,49 @@ as an absolute path:
 
 ```
 POSCAR_Mg1_migration_dataset/
-├── INCAR, POTCAR, KPOINTS, single_point.job
+├── INCAR, POTCAR, KPOINTS
 └── <structure>/
     ├── POSCAR
     ├── <structure>.json
-    └── INCAR, POTCAR, KPOINTS, single_point.job   -> ../
+    ├── INCAR, POTCAR, KPOINTS   -> ../
+    └── single_point.job         (written by the submit command)
 ```
 
-To start a calculation, submit `single_point.job` from inside its structure
-folder. Missing files abort the run before any structure is written.
+Missing files abort the run before any structure is written.
+
+**Check of the DFT inputs.** The POTCAR and INCAR are only linked, never changed,
+and the generator keeps the atom order of the input structure. So the inputs are
+checked, and **a failed check stops the run** with one message listing every
+problem (exit code 1); fix the inputs and run again. The check runs twice (the run then exits with code 1, without a traceback, as it
+does for missing `[dft_setup]` files and invalid values in the input file):
+
+1. Before anything is written, against the structure the generator starts from
+   (after the supercell, if any) and the defect recipe. A failure leaves no
+   output directory.
+2. After generation, against the `POSCAR` of every structure folder. A failure
+   leaves the structures for inspection, but stages no DFT inputs and enters
+   nothing in the database.
+
+| Rule | Error if |
+|---|---|
+| POTCAR order | no `TITEL` / `VRHFIN` headers; the POTCAR elements differ from the species blocks of the structure or of a written `POSCAR` (a `POSCAR` without element symbols, VASP 4 format, is an error too); the recipe removes every atom of an element |
+| Duplicates | an INCAR tag is set more than once (also on one line with `;`, case-insensitive): which value VASP uses is not certain |
+| `MAGMOM` | only where VASP reads it (`ISPIN = 2`, or `LNONCOLLINEAR` / `LSORBIT` with 3 values per atom): the number of values (`n*value` expanded) differs from the atom count of the **vacancy cells**, i.e. the structure minus the removed atoms. Too many values is an error as well: VASP would ignore the extra values at the end, so every moment after a removed atom would shift by one. An INCAR from the full cell has one value per removed atom too many. The message gives the counts, e.g. `MAGMOM needs 55 values (Mg 7, Sc 16, Se 32), e.g. 7*<Mg> 16*<Sc> 32*<Se>` |
+| `NELECT` | set at all (a full-cell `NELECT` is wrong for a vacancy cell; neutral cells need none) |
+| Fresh start | `ISTART = 1`, `2` or `3` (every folder starts without `WAVECAR`); `ICHARG` other than `0` or `2` (or unset): `1` and `11` read `CHGCAR`, `4` reads `POT`, `>= 10` is non-self-consistent, so energies and forces are unusable for training |
+| Single point | `NSW` set and not `0`; `IBRION` set and not `-1` |
+| `LDAU` | `LDAU = .TRUE.` and `LDAUL`, `LDAUU` or `LDAUJ` do not have one value per POTCAR block |
+| Values | `ISPIN`, `ICHARG`, `ISTART`, `IBRION`, `NSW`, `ISIF`, `MAGMOM`, `LDAUL`, `LDAUU` or `LDAUJ` do not parse as numbers; `LNONCOLLINEAR`, `LSORBIT` or `LDAU` is not `.TRUE.` / `.FALSE.` (logical tags are read from their first word) |
+
+`ISIF = 0` (no stress) and text after a value only print a warning. A check
+after generation that finds no structure folder at all is an error too.
+
+**Use a fresh `output_dir`.** With `[dft_setup]` or `[database]` enabled, the run
+stops before writing anything if `output_dir` already holds structure folders (a
+subfolder with a `POSCAR` or `<name>.json`) or staged files (`INCAR`, `POTCAR`,
+`KPOINTS`). Leftovers would otherwise be staged, checked or
+entered in the database with the new run, and an old `KPOINTS` would stay linked
+although the new inputs use `KSPACING`. Other files in the folder are allowed.
 
 ### `[database]`
 
@@ -219,27 +255,23 @@ python -m vacancy_generator.ml_database.register <output_dir> \
     --db-path ml.db --set-name MgSc2Se4_Mg1 --author "Name" [--description "..."]
 ```
 
-**Writing the results.** Each job writes its own result right after VASP. The
-`single_point.job` in `[dft_setup] input_dir` must contain these two lines,
-the first one directly after the VASP call:
+**Writing the results.** Each job writes its own result right after VASP: the job
+script generated by the submit command (see
+[Submitting the calculations](#submitting-the-calculations)) runs
 
 ```bash
-VASP_EXIT=$?   # directly after the VASP call
-python -m vacancy_generator.ml_database.collect_result --vasp-exit $VASP_EXIT
+python3 -m vacancy_generator.ml_database.collect_result \
+    --calc-dir "<structure folder>" --db-path "<db_path>" --vasp-exit $VASP_EXIT
 ```
 
-The repo root must be on `PYTHONPATH` in the job (e.g.
-`export PYTHONPATH=/path/to/MLIP-Vacancy-Generator:$PYTHONPATH`), and the Python
-environment needs `pymatgen`, `numpy` and `h5py`. `python_dependencies/` has scripts that create such an
-environment (conda or venv). The command runs in the
-structure folder, finds the database through `../ml_database.json` and stores
-the three energies, forces, stress, convergence, largest force, the compressed
-OUTCAR and the cost. It exits with 1 if it cannot write (e.g. no OUTCAR, folder
-not registered) and with 2 if the calculation failed (VASP exit not 0, SCF not
-converged, energies or forces missing, POSCAR changed since registration), so
-dependent jobs with `afterok` do not start. If the runner finds no
-`collect_result` in `single_point.job` while `[database]` is enabled, it prints a
-warning.
+with the repo root on `PYTHONPATH` and the venv of `venv_path` activated (it needs
+`pymatgen`, `numpy` and `h5py`; `python_dependencies/` has scripts that create such
+an environment). It stores the three energies, forces, stress, convergence, largest
+force, the compressed OUTCAR and the cost. It exits with 1 if it cannot write (e.g.
+no OUTCAR, folder not registered) and with 2 if the calculation failed (VASP exit
+not 0, SCF not converged, energies or forces missing, POSCAR changed since
+registration). Without `--db-path` it finds the database through
+`../ml_database.json`.
 
 Every collect replaces the stored result as a whole, so a result can be
 collected again at any time, e.g. after the job's collect failed because the
@@ -251,6 +283,125 @@ python -m vacancy_generator.ml_database.collect_result --vasp-exit 0 --calc-dir 
 
 (`--vasp-exit 0` only states that VASP itself ended normally; the result is still
 `failed` if the OUTCAR shows no converged SCF.)
+
+
+### `[slurm]`
+
+Settings of the single-point jobs. Read only by the submit command (below); the
+generator ignores the section. The key names are those of vasp_pipeline's
+`pipeline.inp`, so values can be copied over. Unknown keys (e.g. a typo) and values
+that span several lines are errors.
+
+| Key | Default | Description |
+|---|---|---|
+| `vasp_module` | **required** for submitting | Module(s) loaded in the job (`module load <vasp_module>`), e.g. `chem/vasp/6.6.1`. Several space-separated modules are allowed. Checked with `module avail` before submitting. |
+| `vasp_command` | `vasp` | Command that starts VASP in the structure folder. On JUSTUS 2 the `vasp` wrapper starts MPI itself; elsewhere e.g. `mpirun vasp_std`. |
+| `slurm_nodes` | `1` | `#SBATCH --nodes`. |
+| `slurm_ntasks` | `48` | MPI tasks per node (`#SBATCH --ntasks-per-node`); JUSTUS 2 has 48 cores per node. vasp_pipeline runs its single point with `slurm_ntasks_relaxation`; here it has its own key. KPAR / NCORE of the INCAR must fit it. |
+| `slurm_time_single_point` | `02:00:00` | Wall time per job (`MM`, `HH:MM:SS`, `D-HH:MM:SS`, ...). |
+| `slurm_mem_per_cpu_mb` | `2000` | MB per MPI task (`#SBATCH --mem-per-cpu`). |
+| `email` | empty | SLURM mails on END and FAIL of every job; empty = none. |
+| `venv_path` | empty | Python venv activated in every job (`~` is expanded). It needs `numpy`, `pymatgen` and `h5py`. Empty = the `python3` found after `module load` (its packages are then not checked). |
+
+---
+
+## Submitting the calculations
+
+Once the generator has written and registered a run (`[dft_setup]` and `[database]`
+enabled), submit its single points with the same input file:
+
+```bash
+python -m vacancy_generator.ml_database.submit my_run.inp [--max-jobs N] [--rerun-failed] [--dry-run]
+```
+
+It finds the training set by `set_name` in `db_path` (`[database]`) and takes the
+job settings from `[slurm]`. Run it on the cluster login node, from the folder the
+generator ran in (a relative `db_path` is resolved against the working directory).
+
+**One call at a time.** The command holds a lock (`<db_path>.submit.lock`) while it
+runs; a second call for the same database stops at once ("another submit is
+running", exit code 1). `--dry-run` takes no lock.
+
+**Checks first.** Before anything is submitted it checks that `sbatch` works, that
+`vasp_module` is known to `module avail` (only a warning if there is no `module`
+command), that `venv_path` holds `bin/activate`, and it runs the job's own setup
+(`module purge`, `module load`, venv activation, `PYTHONPATH`) in a login shell and
+checks that its `python3` imports `collect_result` (with `numpy`, `pymatgen`,
+`h5py`; with an empty `venv_path` this is the module's `python3`). It also checks
+that the database is up to date and that every structure folder that may be
+submitted still exists with its `POSCAR`, `INCAR` and `POTCAR`, and that a `KPOINTS`
+link there is not broken (VASP would silently use its `KSPACING` default). Any
+error: nothing is submitted, exit code 1.
+
+**Per structure** (in `config_index` order):
+
+| Status in the database | What happens |
+|---|---|
+| `completed` | skipped |
+| `pending` / `running` with a job that SLURM still has (queued or running) | skipped; `pending` becomes `running` once SLURM reports the job running |
+| `pending` / `running` with a job that has ended, and the folder holds a finished `OUTCAR` (VASP's timing block at the end) | the result is collected now (the job ended before its own collect could write it), not submitted again |
+| `pending` / `running` with a job that has ended without a finished `OUTCAR` (time limit, node failure, ...) | submitted again; the old result is cleared when the new job is recorded |
+| `pending` without job | submitted |
+| `failed` / `cancelled` | skipped and counted. With `--rerun-failed`: if its job is still in SLURM, it waits; otherwise it is submitted again. A failed single point is mostly an unconverged SCF that would fail again with the same INCAR, so look at it first |
+
+Each row is read again right before it is handled. A submission writes
+`single_point.job` into the structure folder (generated from `[slurm]`; an earlier
+one is overwritten), submits it **held** (`sbatch --hold`), then records the SLURM
+job id and the submission time (`slurm_job_id`, `submitted_at`) with status
+`pending` — for a rerun the old result is cleared in the same database write — and
+only then releases the job (`scontrol release`). So a failed `sbatch` (e.g. the job
+limit) leaves the row and its old result untouched, and a failed database write
+cancels the job again. Jobs are named `vasp_sp_s<set id>_c<configuration id>`: if
+a call stopped between `sbatch` and the database write, the next call finds the
+queued job by its name (one `squeue -u $USER` per call), records it and releases it
+instead of submitting the folder twice. A recorded job that is still held (e.g.
+`scontrol release` failed) is released by the next call. The job
+loads the module, activates the venv, removes the outputs of an earlier run in the
+folder (`OUTCAR`, `WAVECAR`, `vasprun.xml`, ...; the linked inputs stay), runs
+`vasp_command` (output in `vasp.log`, SLURM logs `single_point.<job id>.out/.err`)
+and then `collect_result` (see `[database]`). Its exit code is VASP's if VASP failed,
+otherwise `collect_result`'s.
+
+| Option | Effect |
+|---|---|
+| `--max-jobs N` | Keep at most `N` jobs **of this training set** queued or running in SLURM (default: no cap). See below. |
+| `--rerun-failed` | Also submit `failed` and `cancelled` structures again. |
+| `--dry-run` | Run all checks and list what would be done (and show the first job script), without `sbatch` / `scontrol`, without changing the database or the folders. |
+
+**`--max-jobs N`: a cap on the queue, not on one call.** The call first counts the
+structures of the set whose job is pending (held jobs too) or running in SLURM — from
+its one `squeue` listing, by recorded job id or by job name, so a queued job it
+records now and a held job it releases now count as well — and then submits at most
+`N` minus that number (nothing if the set already has `N` or more jobs in SLURM).
+Reruns count like new submissions. The rest is counted as "left to submit". So
+running the same command again later — by hand or from `cron`, e.g. every 30
+minutes — tops the queue up to `N` as jobs finish, like the `%N` throttle of a job
+array. Without `--max-jobs` everything that needs a submission is submitted.
+`--dry-run --max-jobs N` reports the same numbers without submitting. The summary
+shows the cap, e.g. `queue cap (--max-jobs) 50: 47 active, 3 free, 3 submitted now`.
+The cap is per training set: jobs of other sets or other work are not counted.
+
+Every structure is its own SLURM job (no job arrays): its job id is stored in its
+row, and a single structure can be resubmitted or cancelled on its own.
+
+**Job limits on JUSTUS 2** (checked 2026-12-23): the QOS (`normal`) has no per-user
+limit (`MaxSubmitPU` / `MaxJobsPU` empty); the cluster-wide `MaxJobCount` is 60000
+and `MaxArraySize` 1001. So `--max-jobs` is not needed to stay within a limit there;
+use it to keep a share of the queue for other work or to pace a large set. Check
+the limits (they can change, and an account / association can have its own):
+
+```bash
+sacctmgr show qos format=name,maxsubmitjobsperuser,maxjobsperuser
+sacctmgr show assoc where user=$USER format=account,user,maxsubmit,maxjobs,grptres
+scontrol show config | grep -iE 'MaxArraySize|MaxJobCount'
+```
+
+At the end it prints how many structures are completed, failed, cancelled, running,
+queued, collected now, recorded from the queue, submitted now and left to submit,
+and with `--max-jobs` the cap line above.
+If `sbatch`, `scontrol` or the database fails in the middle, the loop stops and the
+summary is still printed: the structures handled so far keep what was written, and
+the next call continues with the rest (exit code 1). Exit code 0 otherwise.
 
 ---
 

@@ -3,21 +3,22 @@
 ``SinglePointInputs`` holds file *contents*, not paths, so it does not depend on
 where they come from. ``file_input_package`` builds it from a folder; a database
 loader only has to return the same object and the rest of the workflow is unchanged.
+
+The job script is not one of these files: ``ml_database.submit`` writes it into each
+structure folder at submission.
 """
 
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
 from typing import Dict, Optional
+
+from .vasp_files import read_incar_text
 
 INCAR_NAME = "INCAR"
 POTCAR_NAME = "POTCAR"
 KPOINTS_NAME = "KPOINTS"
-JOB_NAME = "single_point.job"
-
-_KSPACING_RE = re.compile(rb"(?im)^\s*KSPACING\s*=")
 
 
 @dataclass(frozen=True)
@@ -30,11 +31,11 @@ class SinglePointInputs:
 
     incar: bytes
     potcar: bytes
-    job: bytes
     kpoints: Optional[bytes] = None
 
     def __post_init__(self) -> None:
-        if self.kpoints is None and not _KSPACING_RE.search(self.incar):
+        incar_tags = read_incar_text(self.incar.decode("utf-8", errors="replace"))
+        if self.kpoints is None and "KSPACING" not in incar_tags:
             raise ValueError(
                 "No KPOINTS given and the INCAR has no KSPACING entry: provide "
                 "a KPOINTS file or add KSPACING to the INCAR."
@@ -45,7 +46,6 @@ class SinglePointInputs:
         files = {
             INCAR_NAME: self.incar,
             POTCAR_NAME: self.potcar,
-            JOB_NAME: self.job,
         }
         if self.kpoints is not None:
             files[KPOINTS_NAME] = self.kpoints

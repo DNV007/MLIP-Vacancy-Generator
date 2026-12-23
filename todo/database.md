@@ -6,17 +6,17 @@ Open points from the review of `ml_training_sets` and `ml_training_configuration
 the standalone tables are in `standalone_database/`. The numbered points keep their
 original numbers, so some numbers are missing.
 
-## Built (2026-12-21)
+## Built (2026-12-21, submission 2026-12-22)
 
-The database writer is in `vacancy_generator/ml_database/`, decisions in
-`documentation/database_decisions.md` ("Writing the database"). Not yet run on a real job.
+The database writer and the submit command are in `vacancy_generator/ml_database/`,
+decisions in `documentation/database_decisions.md` ("Writing the database", "Submitting
+the calculations"). `running` is set by the submit command from squeue. Tested on a fake
+cluster (`tests/pipeline_simulation.py`), not yet run on a real job.
 
 ## To build
 
 - Update the set row after the jobs: status, completed_at, convergence_rate, the averages,
   computational_cost_seconds. Nothing does this yet (in collect, or a summary command?)
-- Set a configuration to `running` when its job starts (job script line, or the submit
-  helper, see "Submitting jobs" in TODO.txt)
 - Rattling column: applied_rattling is meant as a standard deviation, the generator uses
   a maximum displacement. Change the column or what it stores. Stored empty until then
 - rattling_seed: format for the seeded/mlip modes (they don't use a list of numbers).
@@ -37,6 +37,11 @@ The database writer is in `vacancy_generator/ml_database/`, decisions in
 - For the merge: `phd_database` has the old ML tables. Our standalone changes go into
   its `init.sql`, with a new schema version and `upgrade_database.py`. The copied files
   (header "Copied from vasp_pipeline") are then replaced by imports
+- Main schema at the merge: the two new columns `slurm_job_id`, `submitted_at` (2026-12-22)
+- To report upstream to vasp_pipeline (found while copying, 2026-12-22): `_int` /
+  `_expand_array` raise OverflowError for "inf" or "1e400"; the TITEL regex misses labels
+  like `H1.25` (VRHFIN covers it); duplicate INCAR tags are not detected (the parser
+  keeps the last one); a logical tag with text after the value reads as false
 
 Open decision:
 - Does a new generator run with the same parameters extend the existing dataset or create a new one? Until decided: always a new one.

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import configparser
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Optional
 
 _VALID_FAMILY_MODES = {"all", "direct", "tetrahedral", "octahedral"}
@@ -21,7 +21,11 @@ def load_inp_file(path: str) -> configparser.ConfigParser:
     if not os.path.isfile(path):
         raise FileNotFoundError(f"Input file not found: {path}")
     cfg = configparser.ConfigParser(inline_comment_prefixes=("#", ";"))
-    cfg.read(path)
+    try:
+        cfg.read(path)
+    except configparser.Error as exc:
+        # e.g. a key given twice: one line for the user, not a traceback
+        raise ValueError(f"{path}: {' '.join(str(exc).split())}") from exc
     return cfg
 
 
@@ -50,8 +54,7 @@ class DftSetup:
         if old_keys:
             raise ValueError(
                 f"[dft_setup] no longer supports {', '.join(old_keys)}. Set "
-                "'input_dir' to a folder with INCAR, POTCAR, single_point.job "
-                "and optionally KPOINTS."
+                "'input_dir' to a folder with INCAR, POTCAR and optionally KPOINTS."
             )
         input_dir = cfg.get("dft_setup", "input_dir", fallback="").strip()
         if not input_dir:
@@ -101,6 +104,91 @@ class DatabaseSetup:
 
 
 # ---------------------------------------------------------------------------
+# [slurm]
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SlurmSetup:
+    """SLURM settings of the single-point jobs (read by ``ml_database.submit`` only).
+
+    Key names as in vasp_pipeline's pipeline.inp, so the values can be carried over.
+    One exception: vasp_pipeline runs its single point with ``slurm_ntasks_relaxation``
+    (the INCAR's KPAR / NCORE were chosen for those tasks); here it is ``slurm_ntasks``.
+    ``vasp_module`` may stay empty for the generator; ``submit`` requires it.
+    """
+
+    slurm_nodes: int = 1
+    slurm_ntasks: int = 48
+    slurm_time_single_point: str = "02:00:00"
+    slurm_mem_per_cpu_mb: int = 2000
+    email: str = ""
+    vasp_module: str = ""
+    vasp_command: str = "vasp"
+    venv_path: str = ""
+
+    @classmethod
+    def from_config(cls, cfg: configparser.ConfigParser) -> Optional["SlurmSetup"]:
+        """Return ``None`` if [slurm] is absent; raise ``ValueError`` on bad values."""
+        if not cfg.has_section("slurm"):
+            return None
+        section = "slurm"
+        known = {f.name for f in fields(cls)}
+        unknown = sorted(set(cfg.options(section)) - known)
+        if unknown:
+            # A typo would otherwise fall back to the default without a word
+            raise ValueError(
+                f"[slurm] unknown key(s): {', '.join(unknown)} — allowed: "
+                f"{', '.join(sorted(known))}."
+            )
+        try:
+            for key in cfg.options(section):
+                if "\n" in cfg.get(section, key):
+                    raise ValueError(
+                        f"[slurm] {key} spans several lines (an indented line below "
+                        "a key continues its value) — it is written into the job "
+                        "script and must be one line."
+                    )
+            values = cls(
+                slurm_nodes=cfg.getint(section, "slurm_nodes", fallback=1),
+                slurm_ntasks=cfg.getint(section, "slurm_ntasks", fallback=48),
+                slurm_time_single_point=cfg.get(
+                    section, "slurm_time_single_point", fallback="02:00:00").strip(),
+                slurm_mem_per_cpu_mb=cfg.getint(section, "slurm_mem_per_cpu_mb",
+                                                fallback=2000),
+                email=cfg.get(section, "email", fallback="").strip(),
+                vasp_module=cfg.get(section, "vasp_module", fallback="").strip(),
+                vasp_command=cfg.get(section, "vasp_command", fallback="vasp").strip(),
+                venv_path=os.path.expanduser(
+                    cfg.get(section, "venv_path", fallback="").strip()),
+            )
+        except configparser.Error as exc:
+            raise ValueError(f"[slurm]: {' '.join(str(exc).split())}") from exc
+        except ValueError as exc:
+            if str(exc).startswith("[slurm]"):
+                raise
+            raise ValueError(f"[slurm]: {exc}") from exc
+        values._validate()
+        return values
+
+    def _validate(self) -> None:
+        # Imported here: slurm.py is standard library only, but lives in ml_database.
+        from .ml_database.slurm import wall_time_seconds
+
+        for key in ("slurm_nodes", "slurm_ntasks", "slurm_mem_per_cpu_mb"):
+            if getattr(self, key) < 1:
+                raise ValueError(f"[slurm] {key} must be >= 1, got {getattr(self, key)}.")
+        try:
+            wall_time_seconds(self.slurm_time_single_point)
+        except ValueError as exc:
+            raise ValueError(
+                f"[slurm] slurm_time_single_point: {exc} — use e.g. 02:00:00 "
+                "(HH:MM:SS) or 1-00:00:00 (D-HH:MM:SS)."
+            ) from exc
+        if not self.vasp_command:
+            raise ValueError("[slurm] vasp_command is empty — e.g. vasp_command = vasp.")
+
+
+# ---------------------------------------------------------------------------
 # Full run config
 # ---------------------------------------------------------------------------
 
@@ -140,6 +228,7 @@ class MigrationRunConfig:
 
     dft_setup: Optional[DftSetup] = None
     database: Optional[DatabaseSetup] = None
+    slurm: Optional[SlurmSetup] = None
 
     @classmethod
     def from_inp_file(cls, path: str) -> "MigrationRunConfig":
@@ -181,6 +270,7 @@ class MigrationRunConfig:
             output_dir_raw=cfg.get("output", "output_dir", fallback="").strip(),
             dft_setup=DftSetup.from_config(cfg),
             database=DatabaseSetup.from_config(cfg),
+            slurm=SlurmSetup.from_config(cfg),
         )
         config._validate()
         return config

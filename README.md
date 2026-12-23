@@ -18,7 +18,8 @@ forces, stress) is stored in an SQLite database.
 **Scope (2026-12):** a standalone module. Input comes from files, output goes to the
 two ML tables `ml_training_sets` and `ml_training_configuration`. It will later be
 merged into the VASP pipeline (`convergence_calcs/vasp_workflow_refactor`) and take
-its input from the database. Status and plans: `todo/TODO.txt`.
+its input from the database. Current goal (MVP): make it work for the example input,
+see `todo/MVP.md`. Status and plans: `todo/TODO.txt`.
 
 ---
 
@@ -51,9 +52,10 @@ Python ≥ 3.11.
 ```
 1. generate      python -m vacancy_generator.migration_runner my_run.inp
                  -> one folder per structure (POSCAR + metadata JSON)
-                 -> INCAR, POTCAR, (KPOINTS), single_point.job linked into each folder
+                 -> INCAR, POTCAR, (KPOINTS) linked into each folder
                  -> with [database]: training set + one 'pending' row per structure
-2. submit        sbatch single_point.job in every structure folder (not automated yet)
+2. submit        python -m vacancy_generator.ml_database.submit my_run.inp [--max-jobs N]
+                 -> single_point.job generated in each folder, sbatch, job id in the database
 3. collect       the job runs collect_result right after VASP
                  -> energies, forces, stress, convergence, cost into the database
 ```
@@ -71,9 +73,11 @@ Every key, the output files and the folder layout are described in
 **[README_inputfile.md](README_inputfile.md)**. The most important sections:
 
 - `[structure]`, `[supercell]`, `[defect]`, `[migration]`, `[output]`: what to generate
-- `[dft_setup]`: folder with `INCAR`, `POTCAR`, `single_point.job` (and optional
-  `KPOINTS`), linked into every structure folder
+- `[dft_setup]`: folder with `INCAR`, `POTCAR` (and optional `KPOINTS`), linked into
+  every structure folder
 - `[database]`: `db_path`, `set_name`, `author`; enters the run into the database
+- `[slurm]`: job settings (`vasp_module`, `slurm_ntasks`, `slurm_time_single_point`,
+  `venv_path`, ...), used by the submit step
 
 Use a new output folder for every run, and don't move it after it is registered.
 
@@ -86,15 +90,23 @@ come from the old script, described in
 
 ### 2. Submit
 
-Not automated yet: submit `single_point.job` from inside each structure folder. The
-job script must contain, directly after the VASP call:
+On the cluster login node, with the same input file:
 
 ```bash
-VASP_EXIT=$?
-python -m vacancy_generator.ml_database.collect_result --vasp-exit $VASP_EXIT
+python -m vacancy_generator.ml_database.submit my_run.inp --dry-run      # checks + what would be submitted
+python -m vacancy_generator.ml_database.submit my_run.inp --max-jobs 100 # keep up to 100 jobs of the set in SLURM
 ```
 
-with the repo root on `PYTHONPATH` and the Python environment activated.
+It finds the training set by `set_name`, checks the environment (`sbatch`, the VASP
+module, the venv and its packages) and the structure folders, then writes a job
+script `single_point.job` from `[slurm]` into each folder that needs a run, submits
+it and stores the job id. Completed structures and jobs still in the queue are
+skipped; a job that ended without its result in the database is collected from its
+finished OUTCAR, or submitted again if there is none; failed ones only with
+`--rerun-failed`. Jobs are submitted held and released once recorded, and only one
+call runs at a time. With `--max-jobs N`, running it again (by hand or from cron)
+tops the queue up to N jobs of the set. Details:
+[README_inputfile.md](README_inputfile.md), "Submitting the calculations".
 
 ### 3. Collect
 
@@ -118,17 +130,17 @@ reads the finished `vasprun.xml` files into `dft_results.csv/.json` instead.
 | Path | Contents |
 |---|---|
 | `vacancy_generator/` | the package: generation, `config.py` (`.inp` parsing), `migration_runner.py` |
-| `vacancy_generator/ml_database/` | database writer: `db_interface.py` (all SQL), `register.py`, `collect_result.py`; parsers copied from vasp_pipeline |
+| `vacancy_generator/ml_database/` | database writer: `db_interface.py` (all SQL), `register.py`, `submit.py` (job submission), `collect_result.py`; parsers, SLURM interface and environment checks copied from vasp_pipeline |
 | `vacancy_generator/dft_extraction/` | older result extraction to CSV/JSON (pymatgen) |
 | `vacancy_generator/file_input_package/` | loads the DFT input files from a folder |
 | `standalone_database/` | SQL schema of the two ML tables |
 | `generate_migration_images.inp` | example input file |
 | `input_files/` | example DFT inputs (dummies for now) |
-| `example_files/` | real VASP output for tests (`OUTCAR_example`) |
+| `example_files/` | real VASP files for tests: `OUTCAR_example`, and `4x4x4/` (a complete single point of the perfect MgSc2Se4 cell: inputs incl. POTCAR, outputs) |
 | `python_dependencies/` | environment setup scripts |
 | `documentation/` | decisions and reasons (`database_decisions.md`), old script guide |
-| `todo/` | open work: `TODO.txt` (scope, status), `numerical_core.md`, `database.md`, `next_steps.txt` |
-| `tests/` | pytest suite and `simulation.py` (end-to-end smoke test) |
+| `todo/` | open work: `MVP.md` (current scope, what is left), `TODO.txt` (scope, status), `numerical_core.md`, `database.md`, `next_steps.txt` |
+| `tests/` | pytest suite, `simulation.py` (generator smoke test), `pipeline_simulation.py` (whole pipeline on a fake cluster) |
 | `generate_vacancy_structures_for_MLIP_dataset*.py`, `README6.md`, `structure_generation/` | older standalone scripts, not used by the package |
 
 ---
@@ -138,6 +150,7 @@ reads the finished `vasprun.xml` files into `dft_results.csv/.json` instead.
 ```bash
 python -m pytest tests/ -q        # unit and integration tests
 python tests/simulation.py        # three real generator runs
+python tests/pipeline_simulation.py  # whole pipeline on a fake cluster (~4.5 min; --full: 349 structures)
 ```
 
 ---

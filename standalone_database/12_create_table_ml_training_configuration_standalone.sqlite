@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS ml_training_configuration (
     -- ---- Metadata: calculation ----
     status TEXT DEFAULT 'pending' CHECK(status IN ('pending', 'running', 'completed', 'failed', 'cancelled')), -- current state of the DFT calculation, same values as dft_calculations.status
     calculation_dir TEXT,           -- absolute path to VASP calculation directory; calculations are not moved afterwards
+    slurm_job_id INTEGER,           -- SLURM job id of the latest submission (ml_database/submit.py), as dft_calculations.slurm_job_id; NULL before the first submission and after a reset for a rerun
+    submitted_at TEXT,              -- when that job was submitted (UTC, ISO 8601), as dft_calculations.submitted_at; NULL together with slurm_job_id
     calculated_at TEXT,             -- timestamp when DFT calculation finished
     outcar_gz BLOB,                 -- gzip-compressed OUTCAR for documentation; all important data parsed into columns above
     cores INT,                             -- CPU cores used for calculation
@@ -110,6 +112,10 @@ ON ml_training_configuration(split);
 -- Duplicate detection via structure hash
 CREATE INDEX idx_ml_training_configuration_hash
 ON ml_training_configuration(structure_hash);
+
+-- Find a configuration by its SLURM job, as idx_dft_calc_slurm in dft_calculations
+CREATE INDEX idx_ml_training_configuration_slurm
+ON ml_training_configuration(slurm_job_id);
 
 -- Each calculation can only be entered once (several NULLs are allowed, so always fill calculation_dir)
 CREATE UNIQUE INDEX idx_ml_training_configuration_calculation_dir

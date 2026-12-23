@@ -6,15 +6,18 @@ import os
 
 from ..single_point_inputs import (
     INCAR_NAME,
-    JOB_NAME,
     KPOINTS_NAME,
     POTCAR_NAME,
     SinglePointInputs,
 )
 
+# Was required here before the job script was generated at submission
+# (ml_database.submit); a leftover copy in input_dir is ignored with a warning.
+IGNORED_JOB_SCRIPT = "single_point.job"
+
 
 def load_single_point_inputs(input_dir: str) -> SinglePointInputs:
-    """Load INCAR, POTCAR, single_point.job and, if present, KPOINTS.
+    """Load INCAR, POTCAR and, if present, KPOINTS.
 
     Raises:
         NotADirectoryError: *input_dir* is not a folder.
@@ -26,12 +29,18 @@ def load_single_point_inputs(input_dir: str) -> SinglePointInputs:
 
     missing = [
         name
-        for name in (INCAR_NAME, POTCAR_NAME, JOB_NAME)
+        for name in (INCAR_NAME, POTCAR_NAME)
         if not os.path.isfile(os.path.join(input_dir, name))
     ]
     if missing:
         raise FileNotFoundError(
             f"[dft_setup] missing in input_dir '{input_dir}': {', '.join(missing)}"
+        )
+    if os.path.exists(os.path.join(input_dir, IGNORED_JOB_SCRIPT)):
+        print(
+            f"WARNING: [dft_setup] {IGNORED_JOB_SCRIPT} in '{input_dir}' is ignored: the "
+            "job script is generated in each structure folder at submission "
+            "(python -m vacancy_generator.ml_database.submit, settings under [slurm])."
         )
 
     def _read(name: str) -> bytes:
@@ -42,6 +51,5 @@ def load_single_point_inputs(input_dir: str) -> SinglePointInputs:
     return SinglePointInputs(
         incar=_read(INCAR_NAME),
         potcar=_read(POTCAR_NAME),
-        job=_read(JOB_NAME),
         kpoints=_read(KPOINTS_NAME) if has_kpoints else None,
     )

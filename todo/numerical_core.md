@@ -1,7 +1,8 @@
 # To do: numerical core
 
 Known problems in structure generation, sorted by priority (2026-12-20). 1, 3, 5
-and 6 affect which structures end up in a dataset.
+and 6 affect which structures end up in a dataset. Which ones belong to the MVP
+(example input only): see `MVP.md`.
 
 ## High: fix before the first real batch of calculations
 
@@ -18,6 +19,27 @@ These put wrong structures or wrong settings into the DFT runs.
    Fix: use `start_cart + delta` as the end point and shift the target point by
    the same lattice vector.
 
+   **Not fixed for now (decided 2026-12-22):** we work only with direct paths until the
+   example system (MgSc2Se4) works; `generate_migration_images.inp` uses
+   `target_family = direct`. Curved families stay as they are until then.
+
+   Findings (2026-12-22, `input_files/POSCAR`, spinel Fd-3m, Mg on 8a):
+   - The direct path already is the tet-oct-tet path: the midpoint of the 4.81 Å hop
+     between neighbouring 8a sites has 6 Se at 2.87 Å, i.e. the empty octahedral 16c
+     site (8a -> 16c -> 8a, the known Mg path in spinels).
+   - The curved families don't go through real pockets either. The pocket point
+     (`estimate_interstitial_target_point`) is a heuristic near the destination vacancy
+     (0.30 / 0.42 × nearest-neighbour distance), and the middle image sits on it. With
+     the boundary fix applied, the tetrahedral one is 0.77 Å from the vacancy with Se at
+     1.95 Å, the octahedral one 1.07 Å from the vacancy with Se at 1.75 Å (Mg-Se bond
+     2.55 Å). The distance filter doesn't reject them.
+
+   Suggestions for when we move to other systems/pathways:
+   - Fix the boundary bug as above (small).
+   - Route curved paths through actual empty sites of the structure (unoccupied
+     Wyckoff positions or a Voronoi analysis) instead of the heuristic pocket point.
+   - Use a curved path only when the straight line comes too close to an atom.
+
 2. **Atoms are not sorted in POTCAR order**: the POTCAR is only linked into the
    calculation folders, never changed, so every POSCAR has to list its elements in the
    order of the POTCAR. Nothing sorts or checks this now: the order of the input
@@ -31,6 +53,17 @@ These put wrong structures or wrong settings into the DFT runs.
      a recipe that removes all atoms of an element, because the linked POTCAR would
      then contain one element too many.
 
+   **Decided 2026-12-22: check only, no sorting.** The POTCAR comes from the same folder
+   as the structure and the generator keeps the atom order, so a mismatch is a problem
+   of the inputs, fixed outside this module. Built as part of the DFT-input check
+   (`vacancy_generator/dft_input_check.py`, see `MVP.md`). Left for later (not in the
+   example):
+   - Input with several blocks of one species (Mg Se Mg Se) and a recipe removing it:
+     the MAGMOM count is checked, but the block boundaries differ between structures,
+     so one shared MAGMOM can put moments on the wrong species in some folders.
+   - A recipe that empties one block of such a species is only caught after the
+     structures are written (nothing is staged).
+
 3. **Unrattled path images skip the distance filter**: `_write_migration_paths` in
    `vacancy_generator/main.py`. They are recorded with
    `distance_filter_passed=True` without being checked. The 7.85 Å direct hop
@@ -40,6 +73,9 @@ These put wrong structures or wrong settings into the DFT runs.
    `vacancy_generator/single_point_inputs.py`. If an earlier run staged a KPOINTS
    file and the new inputs use KSPACING instead, the old KPOINTS stays in place
    and VASP uses it. Until fixed, start with a fresh output folder.
+   **Closed for runs with [dft_setup] or [database] (2026-12-22):** the runner refuses an
+   output folder that already holds structure folders or staged files. `stage()` itself
+   is unchanged, so only a run without those sections could still reuse a folder.
 
 5. **Exact duplicates are written**: `_write_migration_paths` in
    `vacancy_generator/main.py`. The example input gives 1060 structures, 185

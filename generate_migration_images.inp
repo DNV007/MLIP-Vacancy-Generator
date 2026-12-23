@@ -19,7 +19,8 @@ max_atoms  = 400              # hard upper limit on supercell size    (default: 
 recipe = Mg:1                 # REQUIRED — species:count, e.g. "Mg:1" or "Mg:1, Se:2"
 
 [migration]
-target_family    = all        # all | direct | tetrahedral | octahedral  (default: all)
+target_family    = direct     # all | direct | tetrahedral | octahedral  (default: all)
+                              # MgSc2Se4: direct = tet-oct-tet (8a -> 16c -> 8a); see todo/numerical_core.md 1
 hop_cutoff       = 4.0        # max source-to-vacancy distance (Å)        (default: 4.0)
 max_candidates   = 6          # source-site candidates per vacancy        (default: 6)
 max_assignments  = 5          # source→vacancy assignments per combo      (default: 5)
@@ -43,21 +44,34 @@ write_base_structures = true  # write the unperturbed vacancy structure        (
 write_extxyz          = false # write .extxyz files in addition to .vasp       (default: false)
 
 # Shared inputs for the DFT single-point calculations, taken from the DFT relaxation.
-# input_dir must contain INCAR, POTCAR and single_point.job. KPOINTS is optional if
-# the INCAR sets KSPACING. The files are copied once into the output directory and
-# linked into every structure folder, where single_point.job can then be submitted.
+# input_dir must contain INCAR and POTCAR. KPOINTS is optional if the INCAR sets
+# KSPACING. The files are copied once into the output directory and linked into every
+# structure folder. The job script is generated at submission (see [slurm] below);
+# a single_point.job in input_dir is ignored.
 [dft_setup]
 enabled   = true              # false = do not stage any DFT files       (default: true)
 input_dir = ./input_files     # folder with the files listed above
 
 # Enter the run into the ML database (ml_training_sets / ml_training_configuration).
-# One run = one new training set. single_point.job must then call, right after VASP:
-#   VASP_EXIT=$?
-#   python -m vacancy_generator.ml_database.collect_result --vasp-exit $VASP_EXIT
-# See README_inputfile.md, section [database].
+# One run = one new training set. Required for submitting (below): the submit command
+# finds the set by set_name. See README_inputfile.md, section [database].
 [database]
 enabled     = false           # true = write the run to the database   (default: false)
 # db_path     = ./ml_training.db  # SQLite file, created if missing      (required if enabled)
 # set_name    = MgSc2Se4_Mg1_migration  # unique name of the training set (required if enabled)
 # author      = Your Name     # (required if enabled)
 # description =               # optional free text
+
+# SLURM settings of the single-point jobs, read only by the submit command:
+#   python -m vacancy_generator.ml_database.submit generate_migration_images.inp [--max-jobs N]
+# Needs [dft_setup] and [database] above. Key names as in vasp_pipeline's pipeline.inp;
+# values for JUSTUS 2. See README_inputfile.md, sections [slurm] and "Submitting".
+# [slurm]
+# vasp_module             = <vasp_module>  # required, e.g. chem/vasp/6.6.1 on JUSTUS 2
+# vasp_command            = vasp           # JUSTUS 2 wrapper starts MPI itself; else e.g. mpirun vasp_std
+# slurm_nodes             = 1              # (default: 1)
+# slurm_ntasks            = 48             # MPI tasks per node, JUSTUS 2: 48 cores (default: 48)
+# slurm_time_single_point = 02:00:00       # wall time per job (default: 02:00:00)
+# slurm_mem_per_cpu_mb    = 2000           # MB per MPI task (default: 2000)
+# email                   =                # SLURM mails on END, FAIL; empty = none
+# venv_path               = ~/vacancy_generator_env  # venv with numpy, pymatgen, h5py; empty = none

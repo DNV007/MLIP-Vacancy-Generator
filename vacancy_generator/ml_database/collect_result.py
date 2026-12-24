@@ -48,7 +48,6 @@ import json
 import logging
 import sqlite3
 import sys
-from datetime import UTC, datetime
 from pathlib import Path
 
 from pymatgen.core import Structure
@@ -67,6 +66,7 @@ from .db_interface import (
     VASPDBError,
     get_configuration_by_calc_dir,
     record_configuration_result,
+    utc_now,
 )
 from .logging_setup import setup_logging
 from .outcar import (
@@ -107,8 +107,10 @@ def db_path_from_marker(calc_dir: str | Path) -> Path:
         raise VASPDBError(f"{marker} has no usable db_path: {exc}") from exc
 
 
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
+def _record_failed_empty(db_path: str | Path, config_id: int) -> None:
+    """Status 'failed' with an empty result (clears what an earlier collect stored)."""
+    record_configuration_result(db_path, config_id, status="failed",
+                                calculated_at=utc_now(), result=ConfigurationResult())
 
 
 def _check_structure(calc_dir: Path, config: MLConfiguration,
@@ -128,14 +130,42 @@ def _check_structure(calc_dir: Path, config: MLConfiguration,
     return len(poscar)
 
 
+def _forces_blob(text: str, n_atoms: int, *, structure_ok: bool,
+                 problems: list[str]) -> bytes | None:
+    """
+    The forces of the last ionic step as .npy, or None (a problem is added if they
+    are missing or do not fit the atom count; not stored if the structure is wrong).
+    """
+    try:
+        forces = last_forces(text)
+    except ValueError as exc:
+        problems.append(str(exc))
+        return None
+    if forces.shape[0] != n_atoms:
+        problems.append(f"{forces.shape[0]} force rows in the OUTCAR, but "
+                        f"{n_atoms} atoms in the structure — forces not stored")
+        return None
+    return array_to_npy_bytes(forces) if structure_ok else None
+
+
+def _stress_blob(text: str) -> bytes | None:
+    """The stress (eV/Å³, Voigt, ASE sign) as .npy, or None (unreadable: a warning)."""
+    try:
+        stress_kB = last_stress_kB(text)
+    except ValueError as exc:
+        log.warning("Stress not stored: %s", exc)
+        return None
+    if stress_kB is None:
+        return None
+    return array_to_npy_bytes(stress_kB_to_voigt_eV_per_A3(stress_kB))
+
+
 def _store_result(config: MLConfiguration, calc_dir: Path, vasp_exit: int,
                   db_path: str | Path) -> str:
     config_id = config.configuration_id
     outcar_path = calc_dir / _OUTCAR
     if not outcar_path.is_file():
-        # Empty result: clears what an earlier collect may have stored
-        record_configuration_result(db_path, config_id, status="failed",
-                                    calculated_at=_now(), result=ConfigurationResult())
+        _record_failed_empty(db_path, config_id)
         log.error("Configuration %d failed: OUTCAR missing in %s (VASP exit %d)",
                   config_id, calc_dir, vasp_exit)
         raise OutcarMissingError(f"OUTCAR not found: {outcar_path}")
@@ -147,27 +177,9 @@ def _store_result(config: MLConfiguration, calc_dir: Path, vasp_exit: int,
     problems: list[str] = []
 
     n_atoms = _check_structure(calc_dir, config, problems)
-    structure_ok = not problems
-    forces_blob = None
-    try:
-        forces = last_forces(text)
-    except ValueError as exc:
-        problems.append(str(exc))
-    else:
-        if forces.shape[0] != n_atoms:
-            problems.append(f"{forces.shape[0]} force rows in the OUTCAR, but "
-                            f"{n_atoms} atoms in the structure — forces not stored")
-        elif structure_ok:
-            forces_blob = array_to_npy_bytes(forces)
-
-    stress_blob = None
-    try:
-        stress_kB = last_stress_kB(text)
-    except ValueError as exc:
-        log.warning("Stress not stored: %s", exc)
-    else:
-        if stress_kB is not None:
-            stress_blob = array_to_npy_bytes(stress_kB_to_voigt_eV_per_A3(stress_kB))
+    forces_blob = _forces_blob(text, n_atoms, structure_ok=not problems,
+                               problems=problems)
+    stress_blob = _stress_blob(text)
 
     energies_present = None not in (energies.free_energy_eV,
                                     energies.energy_without_entropy_eV,
@@ -195,7 +207,7 @@ def _store_result(config: MLConfiguration, calc_dir: Path, vasp_exit: int,
         computational_cost_cpu_seconds=cost.cpu_s if cost else None,
     )
     record_configuration_result(db_path, config_id, status=status,
-                                calculated_at=_now(), result=result)
+                                calculated_at=utc_now(), result=result)
 
     version = read_vasp_version(outcar_path)
     if version is not None:     # no column for it in the ML tables yet
@@ -212,8 +224,7 @@ def _store_result(config: MLConfiguration, calc_dir: Path, vasp_exit: int,
 def _mark_failed(db_path: str | Path, config_id: int, calc_dir: Path) -> None:
     """Last resort after an unexpected error: status 'failed', results cleared."""
     try:
-        record_configuration_result(db_path, config_id, status="failed",
-                                    calculated_at=_now(), result=ConfigurationResult())
+        _record_failed_empty(db_path, config_id)
     except Exception as exc:  # noqa: BLE001 — the original error is re-raised
         log.error("Could not set configuration %d to 'failed' either (%s); it keeps "
                   "its old status", config_id, exc)

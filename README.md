@@ -10,6 +10,12 @@ From a parent crystal structure (POSCAR) it builds:
 - interpolated migration paths of an atom hopping into a vacancy (direct, or curved
   through a tetrahedral / octahedral pocket),
 - rattled copies of these structures,
+- optionally only one of each set of symmetry-equivalent paths, each reduced to the
+  part that symmetry does not repeat (`[migration] symmetry_reduction`; the example
+  input gives 63 structures instead of 289),
+- a minimum-distance check of every structure (rattled or not): a structure with two
+  atoms too close is not written, with a warning for unrattled ones, since the DFT
+  calculation may crash,
 
 and writes one folder per structure, ready for a VASP single point. With the
 database enabled, every structure and, after its job, its DFT result (energies,
@@ -40,7 +46,7 @@ PYTHON_MODULE=devel/python/3.13.3 bash python_dependencies/create_venv.sh   # cl
 | `pymatgen`, `numpy` | everything |
 | `h5py` | the database (`[database]`, `collect_result`) |
 | `ase` | optional: `.extxyz` export, SOAP pruning |
-| `dscribe` | optional: SOAP diversity pruning |
+| `dscribe` | optional: SOAP diversity pruning (does not import with NumPy 2.5; its Numba needs NumPy <= 2.4) |
 | `pytest`, `ruff` | tests, lint |
 
 Python ≥ 3.11.
@@ -86,7 +92,8 @@ There is also an interactive generator that asks for every parameter
 `migration`) but no DFT staging or database yet. The modes and most of its prompts
 come from the old script, described in
 [documentation/legacy_v3_script_guide.md](documentation/legacy_v3_script_guide.md)
-(the migration prompts are not in there).
+(the migration prompts are not in there). Its migration mode also asks
+"Reduce migration paths by symmetry?" (default no) and then for the tolerance.
 
 ### 2. Submit
 
@@ -129,7 +136,7 @@ reads the finished `vasprun.xml` files into `dft_results.csv/.json` instead.
 
 | Path | Contents |
 |---|---|
-| `vacancy_generator/` | the package: generation, `config.py` (`.inp` parsing), `migration_runner.py` |
+| `vacancy_generator/` | the package: generation, `config.py` (`.inp` parsing), `migration_runner.py`, `migration_symmetry.py` (symmetry reduction of migration paths) |
 | `vacancy_generator/ml_database/` | database writer: `db_interface.py` (all SQL), `register.py`, `submit.py` (job submission), `collect_result.py`; parsers, SLURM interface and environment checks copied from vasp_pipeline |
 | `vacancy_generator/dft_extraction/` | older result extraction to CSV/JSON (pymatgen) |
 | `vacancy_generator/file_input_package/` | loads the DFT input files from a folder |
@@ -138,9 +145,9 @@ reads the finished `vasprun.xml` files into `dft_results.csv/.json` instead.
 | `input_files/` | example DFT inputs (dummies for now) |
 | `example_files/` | real VASP files for tests: `OUTCAR_example`, and `4x4x4/` (a complete single point of the perfect MgSc2Se4 cell: inputs incl. POTCAR, outputs) |
 | `python_dependencies/` | environment setup scripts |
-| `documentation/` | decisions and reasons (`database_decisions.md`), old script guide |
+| `documentation/` | decisions and reasons (`database_decisions.md`, `code_simplification_2026-12-24.md`), old script guide |
 | `todo/` | open work: `MVP.md` (current scope, what is left), `TODO.txt` (scope, status), `numerical_core.md`, `database.md`, `next_steps.txt` |
-| `tests/` | pytest suite, `simulation.py` (generator smoke test), `pipeline_simulation.py` (whole pipeline on a fake cluster) |
+| `tests/` | pytest suite (shared code in `helpers.py`, `conftest.py`), `simulation.py` (real generator runs, output checked), `pipeline_simulation.py` (whole pipeline on a fake cluster) |
 | `generate_vacancy_structures_for_MLIP_dataset*.py`, `README6.md`, `structure_generation/` | older standalone scripts, not used by the package |
 
 ---
@@ -149,8 +156,8 @@ reads the finished `vasprun.xml` files into `dft_results.csv/.json` instead.
 
 ```bash
 python -m pytest tests/ -q        # unit and integration tests
-python tests/simulation.py        # three real generator runs
-python tests/pipeline_simulation.py  # whole pipeline on a fake cluster (~4.5 min; --full: 349 structures)
+python tests/simulation.py        # three real generator runs, output checked (~8 s)
+python tests/pipeline_simulation.py  # whole pipeline on a fake cluster (63 structures, ~4 min; --full: no symmetry reduction, 289 structures)
 ```
 
 ---

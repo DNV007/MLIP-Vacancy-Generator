@@ -14,10 +14,11 @@ Deliverables tbd:
 4. Database interface for structure input
 
 ---
-Status (as of 2026-12-23)
+Status (as of 2026-12-24)
 
 Working:
-- Structure generation (vacancies, symmetry dedup, migration paths, rattling, distance filter): works, tested. Known bugs in todo/numerical_core.md
+- Structure generation (vacancies, symmetry dedup, migration paths, rattling, distance filter on every structure incl. unrattled images and bases since 2026-12-24 (bug 3), with a warning): works, tested. Bugs 3 and 5 (with symmetry_reduction; still present with it off) fixed 2026-12-24; 6, 8 and 9 fixed 2026-12-23. Known bugs in todo/numerical_core.md
+- Symmetry reduction of migration paths ([migration] symmetry_reduction, 2026-12-24; default off; the example sets it): equivalent hops written once, each path reduced by a general symmetry check to [0, t_max] (no reduction without enough symmetry), structure checks only verify; 63 structures instead of 289 (72 with saddle_shift 0), symmetry_multiplicity per structure (metadata and database column), start image noted on the base (notes). Works, tested. Open points (cross-combination duplicates, multi-hop paths, minimum-image bug 19): todo/numerical_core.md
 - One folder per structure with POSCAR and a .json metadata file: works, tested
 - File input (input_dir with INCAR, POTCAR, optional KPOINTS), linked into every structure folder: works, tested
 - DFT-input check (dft_input_check.py): POTCAR order, MAGMOM count, single-point tags; a failed check means nothing is written
@@ -26,10 +27,10 @@ Working:
 - Database writer (vacancy_generator/ml_database/): the generator run registers the set and one row per structure ([database] in the .inp); each job writes its result with collect_result after VASP. Tested with the example OUTCAR, never run on a real job
 - Job submission (ml_database/submit.py, [slurm] in the .inp): generated job script, one SLURM job per structure, --max-jobs N keeps at most N of the set in the queue. Tested with fake SLURM tools
 - Whole pipeline on a fake cluster (tests/pipeline_simulation.py, real example_files/4x4x4 inputs): all checks pass
+- Code simplification review (2026-12-24): shared helpers instead of duplicated code, output byte-identical before/after; tests/simulation.py now runs the real entry points. Left over: todo/numerical_core.md, "Code cleanups"
 
 Still to build (for the MVP: the list in MVP.md):
 Database: see todo/database.md
 Bugs and missing generator output: see todo/numerical_core.md
 Neither of the two:
-1. Generator bugs 3, 5, 6, 8, 9 (MVP.md, numerical_core.md): next
-2. First real test: INCAR/POTCAR/KPOINTS from example_files/4x4x4 (ICHARG = 2; LORBIT/NEDOS output volume to decide), [slurm] for JUSTUS 2, submit --max-jobs 1, check the row in the database (details in MVP.md)
+1. First real test (next): INCAR/POTCAR/KPOINTS from example_files/4x4x4 (ICHARG = 2; LORBIT/NEDOS output volume to decide), [slurm] for JUSTUS 2, submit --max-jobs 1, check the row in the database (details in MVP.md)

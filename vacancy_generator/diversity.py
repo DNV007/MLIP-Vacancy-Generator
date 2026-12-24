@@ -70,6 +70,22 @@ def defect_local_soap_vector(defect_structure: Structure,
     return vector
 
 
+def defect_local_soap_vectors(defect_structures: Sequence[Structure],
+                              parent_structure: Structure,
+                              removed_combos: Sequence[Tuple[int, ...]],
+                              species: Sequence[str],
+                              r_cut: float,
+                              n_max: int,
+                              l_max: int,
+                              sigma: float) -> List[np.ndarray]:
+    """One defect-local SOAP vector per structure (one descriptor for all of them)."""
+    soap = build_soap_descriptor(species, r_cut=r_cut, n_max=n_max, l_max=l_max, sigma=sigma)
+    return [
+        defect_local_soap_vector(defect_structure, parent_structure, combo, soap)
+        for defect_structure, combo in zip(defect_structures, removed_combos)
+    ]
+
+
 def farthest_point_sample(vectors: List[np.ndarray], target_count: int) -> List[int]:
     """Select a diverse subset of vectors by farthest-point sampling.
 
@@ -114,9 +130,7 @@ def select_diverse_structures_by_soap(defect_structures: List[Structure],
     if len(defect_structures) != len(removed_combos):
         raise ValueError("defect_structures and removed_combos must have the same length.")
 
-    soap = build_soap_descriptor(species, r_cut=r_cut, n_max=n_max, l_max=l_max, sigma=sigma)
-    vectors = [
-        defect_local_soap_vector(defect_structure, parent_structure, combo, soap)
-        for defect_structure, combo in zip(defect_structures, removed_combos)
-    ]
+    vectors = defect_local_soap_vectors(defect_structures, parent_structure, removed_combos,
+                                        species, r_cut=r_cut, n_max=n_max, l_max=l_max,
+                                        sigma=sigma)
     return farthest_point_sample(vectors, max_count)

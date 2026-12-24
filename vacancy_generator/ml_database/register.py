@@ -34,6 +34,7 @@ from typing import Any
 
 from pymatgen.core import Structure
 
+from ..io import BASE_STRUCTURE_FILE
 from ..structure_hash import structure_hash
 from .arrays import structure_to_hdf5_bytes
 from .db_interface import (
@@ -50,7 +51,6 @@ from .logging_setup import setup_logging
 log = logging.getLogger(__name__)
 
 SUMMARY_JSON = "summary.json"
-BASE_STRUCTURE_FILE = "base_structure.vasp"
 POSCAR = "POSCAR"
 ML_DATABASE_JSON = "ml_database.json"
 
@@ -94,11 +94,16 @@ def find_structure_dirs(output_dir: Path) -> list[tuple[Path, Path]]:
     return pairs
 
 
-def _read_json(path: Path) -> dict[str, Any]:
+def _load_json(path: Path) -> Any:
+    """The JSON content of path; ValueError if it is not valid JSON."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise ValueError(f"{path} is not valid JSON: {exc}") from exc
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    data = _load_json(path)
     if not isinstance(data, dict):
         raise ValueError(f"{path} does not hold a JSON object")  # noqa: TRY004
     return data
@@ -112,8 +117,8 @@ def _rattling_seed(meta: dict[str, Any], sampling_seed: int | None) -> tuple[int
     """
     [sampling_seed, combo_index, path_index, image_index, seed_index] of a rattled
     path image (the SeedSequence of main._write_migration_paths), else None. None as
-    well while a part is not written by the generator (sampling_seed, see
-    todo/numerical_core.md "Needed by the database").
+    well if a part is missing (sidecars written before sampling_seed / image_index
+    were added to them).
     """
     if meta.get("seed_index") is None or meta.get("migration_target_family") is None:
         return None
@@ -132,13 +137,38 @@ def read_poscar(structure_dir: Path) -> Structure:
     return Structure.from_file(str(poscar))
 
 
+# ConfigurationSpec field -> sidecar key, for structures on a migration path
+# (the columns stay NULL for structures that are not on a path).
+_PATH_COLUMNS: dict[str, str] = {
+    "path_family": "migration_target_family",
+    "path_index": "path_index",
+    "image_index": "image_index",
+    "path_fraction": "path_fraction",
+    "saddle_sign": "saddle_sign",
+    "symmetry_multiplicity": "symmetry_multiplicity",
+}
+
+
+def _path_fields(meta: dict[str, Any]) -> dict[str, Any]:
+    """The path columns of a structure: from the sidecar on a path, else all None."""
+    on_path = meta.get("migration_target_family") is not None
+    fields = {col: meta.get(key) if on_path else None for col, key in _PATH_COLUMNS.items()}
+    fields["moving_atoms"] = (_int_list(meta.get("migration_source_indices"))
+                              if on_path else None)
+    return fields
+
+
 def configuration_spec(
     structure_dir: Path, structure: Structure, meta: dict[str, Any],
     sampling_seed: int | None,
 ) -> ConfigurationSpec:
-    """One ml_training_configuration row from a structure folder and its sidecar."""
+    """
+    One ml_training_configuration row from a structure folder and its sidecar.
+    sampling_seed is the run's seed from summary.json, used if the sidecar has none.
+    """
     topology = meta.get("vacancy_topology")
-    on_path = meta.get("migration_target_family") is not None
+    if meta.get("sampling_seed") is not None:
+        sampling_seed = int(meta["sampling_seed"])
     return ConfigurationSpec(
         structure_hdf5=structure_to_hdf5_bytes(structure),
         structure_hash=structure_hash(structure),
@@ -153,14 +183,11 @@ def configuration_spec(
         # Column means a standard deviation, the generator uses a maximum
         # displacement (open point in todo/database.md): left empty.
         applied_rattling=None,
-        path_family=meta.get("migration_target_family") if on_path else None,
-        path_index=meta.get("path_index") if on_path else None,
-        image_index=meta.get("image_index") if on_path else None,
-        path_fraction=meta.get("path_fraction") if on_path else None,
-        moving_atoms=_int_list(meta.get("migration_source_indices")) if on_path else None,
-        saddle_sign=meta.get("saddle_sign") if on_path else None,
+        **_path_fields(meta),
         rattling_seed=_rattling_seed(meta, sampling_seed),
+        sampling_seed=sampling_seed,
         status="pending",
+        notes=meta.get("notes") or None,
     )
 
 
@@ -189,26 +216,15 @@ def _run_folder_names(output_dir: Path) -> set[str] | None:
     path = output_dir / _METADATA_JSON
     if not path.is_file():
         return None
-    try:
-        records = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{path} is not valid JSON: {exc}") from exc
+    records = _load_json(path)
     return {Path(r["poscar_file"]).parts[0] for r in records
             if isinstance(r, dict) and r.get("poscar_file")}
 
 
-def check_tree_consistency(
-    output_dir: Path, summary: dict[str, Any], base: Structure,
-    folders: list[tuple[Path, Structure, dict[str, Any]]],
-) -> None:
-    """
-    Raise VASPDBError if the structure folders are not exactly those of this run, e.g.
-    stale folders of an earlier run in a reused output directory, which would be
-    entered against the wrong base structure:
-      - their number must equal the written-structure counters of summary.json, and
-        their names those of metadata.json (when present);
-      - each structure must have len(base) minus its removed sites atoms.
-    """
+def _check_folder_names(output_dir: Path, summary: dict[str, Any],
+                        folders: list[tuple[Path, Structure, dict[str, Any]]]) -> None:
+    """The folders must be those of metadata.json (when present) and as many as the
+    written-structure counters of summary.json."""
     missing = [key for key in _WRITTEN_COUNTERS if key not in summary]
     if missing:
         raise VASPDBError(f"summary.json in {output_dir} lacks {', '.join(missing)} — "
@@ -228,6 +244,11 @@ def check_tree_consistency(
             f"{expected} ({' + '.join(f'{k} {summary[k]}' for k in _WRITTEN_COUNTERS)})"
             " — stale folders of an earlier run? Use a fresh output directory; "
             "nothing written")
+
+
+def _check_atom_counts(base: Structure,
+                       folders: list[tuple[Path, Structure, dict[str, Any]]]) -> None:
+    """Each structure must have len(base) minus its removed sites atoms."""
     wrong = []
     for sub, structure, meta in folders:
         n_expected = len(base) - len(meta.get("removed_indices") or [])
@@ -237,6 +258,39 @@ def check_tree_consistency(
         raise VASPDBError(
             f"Structures that do not fit {BASE_STRUCTURE_FILE} ({len(base)} atoms minus "
             f"the removed sites): {', '.join(wrong)} — nothing written")
+
+
+def _check_sampling_seeds(summary: dict[str, Any],
+                          folders: list[tuple[Path, Structure, dict[str, Any]]]) -> None:
+    """A sidecar's sampling_seed (if it has one) must equal that of summary.json."""
+    run_seed = summary.get("sampling_seed")
+    other_seed = sorted(
+        f"{sub.name} ({meta['sampling_seed']})" for sub, _, meta in folders
+        if meta.get("sampling_seed") is not None and meta["sampling_seed"] != run_seed
+    )
+    if other_seed:
+        raise VASPDBError(
+            f"Structures whose sampling_seed differs from summary.json's ({run_seed}): "
+            f"{', '.join(other_seed)} — not from this run (stale?); use a fresh output "
+            "directory; nothing written")
+
+
+def check_tree_consistency(
+    output_dir: Path, summary: dict[str, Any], base: Structure,
+    folders: list[tuple[Path, Structure, dict[str, Any]]],
+) -> None:
+    """
+    Raise VASPDBError if the structure folders are not exactly those of this run, e.g.
+    stale folders of an earlier run in a reused output directory, which would be
+    entered against the wrong base structure:
+      - their number must equal the written-structure counters of summary.json, and
+        their names those of metadata.json (when present);
+      - each structure must have len(base) minus its removed sites atoms;
+      - a sidecar's sampling_seed (if it has one) must equal that of summary.json.
+    """
+    _check_folder_names(output_dir, summary, folders)
+    _check_atom_counts(base, folders)
+    _check_sampling_seeds(summary, folders)
 
 
 def training_set_spec(
@@ -296,7 +350,7 @@ def register_output_dir(
     if not summary_path.is_file():
         raise FileNotFoundError(f"{summary_path} missing — not a generator output tree?")
     summary = _read_json(summary_path)
-    sampling_seed = summary.get("sampling_seed")   # not written by the generator yet
+    sampling_seed = summary.get("sampling_seed")   # sidecar value preferred (configuration_spec)
 
     pairs = find_structure_dirs(output_dir)
     if not pairs:

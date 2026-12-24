@@ -1,42 +1,45 @@
-"""Output summaries, dataset statistics, and SOAP distance reports."""
+"""Output summaries, dataset statistics, SOAP distance reports and the run's output files."""
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict
-from typing import Dict, List, Sequence, Tuple
+import os
+from collections import Counter
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from pymatgen.core import Structure
 
 from ._compat import ASE_ADAPTOR_AVAILABLE, DSCRIBE_AVAILABLE
-from .diversity import build_soap_descriptor, defect_local_soap_vector
+from .diversity import defect_local_soap_vectors
+from .io import save_json, save_metadata_csv
+from .records import MetadataRecord
 from .structure_ops import remove_sites_from_structure
-from .structure_utils import get_species_counts
 
 
-def describe_output_summary(records: List[dict]) -> None:
+def _count_written(records: Sequence[MetadataRecord]) -> int:
+    """Records of written structures (everything but ``rejected_*``)."""
+    return sum(1 for r in records if not r.record_type.startswith("rejected_"))
+
+
+def describe_output_summary(records: Sequence[MetadataRecord]) -> None:
     """Print a short summary of what was written to disk."""
     print("\nGeneration summary:")
     if not records:
         print("  No structures were written.")
         return
 
-    by_type: Dict[str, int] = defaultdict(int)
-    for record in records:
-        by_type[record.record_type] += 1
-
+    by_type = Counter(record.record_type for record in records)
     for key in sorted(by_type):
         print(f"  {key}: {by_type[key]}")
 
-    written = sum(1 for r in records if not r.record_type.startswith("rejected_"))
-    print(f"  Total written structures: {written}")
+    print(f"  Total written structures: {_count_written(records)}")
 
 
-def build_dataset_report(records: List[dict], summary: dict) -> dict:
+def build_dataset_report(records: Sequence[MetadataRecord], summary: dict) -> dict:
     """Build a compact report of uniqueness and diversity statistics."""
     report: dict = {
         "total_records": len(records),
-        "written_records": sum(1 for r in records if not r.record_type.startswith("rejected_")),
+        "written_records": _count_written(records),
         "record_type_counts": dict(Counter(r.record_type for r in records)),
         "unique_canonical_hashes": len(
             {r.canonical_hash for r in records if r.canonical_hash}
@@ -69,6 +72,16 @@ def build_dataset_report(records: List[dict], summary: dict) -> dict:
     return report
 
 
+def empty_soap_stats() -> dict:
+    """SOAP distance statistics of a run without SOAP distances."""
+    return {
+        "soap_distance_pairs": 0,
+        "soap_distance_min": None,
+        "soap_distance_mean": None,
+        "soap_distance_max": None,
+    }
+
+
 def build_soap_distance_report(
     working_structure: Structure,
     base_combos: List[Tuple[int, ...]],
@@ -77,31 +90,23 @@ def build_soap_distance_report(
     soap_config: dict,
 ) -> Tuple[List[dict], dict]:
     """Compute pairwise SOAP distances for selected base defects."""
-    empty_stats: dict = {
-        "soap_distance_pairs": 0,
-        "soap_distance_min": None,
-        "soap_distance_mean": None,
-        "soap_distance_max": None,
-    }
-
     if len(base_combos) < 2:
-        return [], empty_stats
+        return [], empty_soap_stats()
     if not (DSCRIBE_AVAILABLE and ASE_ADAPTOR_AVAILABLE):
-        return [], empty_stats
+        return [], empty_soap_stats()
 
     defect_structures = [remove_sites_from_structure(working_structure, combo)
                          for combo in base_combos]
-    soap = build_soap_descriptor(
+    vectors = defect_local_soap_vectors(
+        defect_structures,
+        working_structure,
+        base_combos,
         species,
         r_cut=soap_config["r_cut"],
         n_max=soap_config["n_max"],
         l_max=soap_config["l_max"],
         sigma=soap_config["sigma"],
     )
-    vectors = [
-        defect_local_soap_vector(defect_structure, working_structure, combo, soap)
-        for defect_structure, combo in zip(defect_structures, base_combos)
-    ]
 
     rows: List[dict] = []
     distances: List[float] = []
@@ -126,3 +131,28 @@ def build_soap_distance_report(
         "soap_distance_max": float(max(distances)) if distances else None,
     }
     return rows, stats
+
+
+def write_run_outputs(
+    records: Sequence[MetadataRecord],
+    summary: dict,
+    output_dir: str,
+    extra_report: Optional[dict] = None,
+    soap_rows: Optional[List[dict]] = None,
+) -> Dict[str, str]:
+    """Write metadata.csv, metadata.json, summary.json, (with ``soap_rows``)
+    soap_distances.csv and report.json (``extra_report`` merged into the report), in
+    this order, into ``output_dir``. Returns the paths by file name."""
+    paths = {name: os.path.join(output_dir, name) for name in (
+        "metadata.csv", "metadata.json", "summary.json", "soap_distances.csv",
+        "report.json")}
+    save_metadata_csv(records, paths["metadata.csv"])
+    save_json(records, paths["metadata.json"])
+    save_json(summary, paths["summary.json"])
+    if soap_rows is not None:
+        save_metadata_csv(soap_rows, paths["soap_distances.csv"])
+    report = build_dataset_report(records, summary)
+    if extra_report:
+        report.update(extra_report)
+    save_json(report, paths["report.json"])
+    return paths

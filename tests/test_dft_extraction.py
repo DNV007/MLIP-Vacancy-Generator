@@ -8,6 +8,7 @@ import os
 
 import numpy as np
 import pytest
+from helpers import combo_context
 
 from vacancy_generator.dft_extraction.extract import extract_one, read_join_key
 from vacancy_generator.dft_extraction.records import DftResultRecord
@@ -23,8 +24,9 @@ from vacancy_generator.dft_extraction.runner import (
 # ---------------------------------------------------------------------------
 
 def _make_structure_folder(output_dir, name: str, *, sidecar: bool = True,
-                           poscar_file: str | None = None) -> str:
-    """Create a generation-style structure subfolder; return its path."""
+                           poscar_file: str | None = None, vasprun: bool = False) -> str:
+    """Create a generation-style structure subfolder (``vasprun``: with an empty
+    vasprun.xml); return its path."""
     structure_dir = os.path.join(str(output_dir), name)
     os.makedirs(structure_dir, exist_ok=True)
     with open(os.path.join(structure_dir, "POSCAR"), "w", encoding="utf-8") as handle:
@@ -36,7 +38,14 @@ def _make_structure_folder(output_dir, name: str, *, sidecar: bool = True,
         }
         with open(os.path.join(structure_dir, f"{name}.json"), "w", encoding="utf-8") as handle:
             json.dump(payload, handle)
+    if vasprun:
+        open(os.path.join(structure_dir, "vasprun.xml"), "w").close()
     return structure_dir
+
+
+def _sidecar(structure_dir: str) -> str:
+    """The <folder>.json sidecar of a structure folder."""
+    return os.path.join(structure_dir, f"{os.path.basename(structure_dir)}.json")
 
 
 class _FakeVasprun:
@@ -108,7 +117,7 @@ class TestDftResultRecord:
 class TestExtractOne:
     def test_missing_vasprun_returns_missing_status(self, tmp_path):
         structure_dir = _make_structure_folder(tmp_path, "Mg1_base0001")
-        sidecar = os.path.join(structure_dir, "Mg1_base0001.json")
+        sidecar = _sidecar(structure_dir)
 
         record = extract_one(structure_dir, sidecar)
 
@@ -122,7 +131,7 @@ class TestExtractOne:
         structure_dir = _make_structure_folder(
             tmp_path, "odd_folder", poscar_file="renamed/elsewhere/POSCAR"
         )
-        sidecar = os.path.join(structure_dir, "odd_folder.json")
+        sidecar = _sidecar(structure_dir)
         record = extract_one(structure_dir, sidecar)
         assert record.poscar_file == "renamed/elsewhere/POSCAR"
 
@@ -136,9 +145,8 @@ class TestExtractOne:
             read_join_key(sidecar)
 
     def test_successful_parse_populates_fields(self, tmp_path, monkeypatch):
-        structure_dir = _make_structure_folder(tmp_path, "Mg1_base0001")
-        sidecar = os.path.join(structure_dir, "Mg1_base0001.json")
-        open(os.path.join(structure_dir, "vasprun.xml"), "w").close()
+        structure_dir = _make_structure_folder(tmp_path, "Mg1_base0001", vasprun=True)
+        sidecar = _sidecar(structure_dir)
         _patch_vasprun(monkeypatch, _FakeVasprun)
 
         record = extract_one(structure_dir, sidecar)
@@ -158,9 +166,8 @@ class TestExtractOne:
         json.dumps(record.to_dict())
 
     def test_unconverged_scf_is_flagged(self, tmp_path, monkeypatch):
-        structure_dir = _make_structure_folder(tmp_path, "Mg1_base0002")
-        sidecar = os.path.join(structure_dir, "Mg1_base0002.json")
-        open(os.path.join(structure_dir, "vasprun.xml"), "w").close()
+        structure_dir = _make_structure_folder(tmp_path, "Mg1_base0002", vasprun=True)
+        sidecar = _sidecar(structure_dir)
 
         class _Unconverged(_FakeVasprun):
             def __init__(self, *args, **kwargs):
@@ -175,9 +182,8 @@ class TestExtractOne:
         assert record.energy_eV == pytest.approx(-42.5)
 
     def test_parser_exception_returns_unparsable(self, tmp_path, monkeypatch):
-        structure_dir = _make_structure_folder(tmp_path, "Mg1_base0003")
-        sidecar = os.path.join(structure_dir, "Mg1_base0003.json")
-        open(os.path.join(structure_dir, "vasprun.xml"), "w").close()
+        structure_dir = _make_structure_folder(tmp_path, "Mg1_base0003", vasprun=True)
+        sidecar = _sidecar(structure_dir)
 
         class _Broken:
             def __init__(self, *args, **kwargs):
@@ -271,20 +277,10 @@ class TestRunner:
 # ---------------------------------------------------------------------------
 
 class TestSerialiserWideningRegression:
-    @staticmethod
-    def _combo_context():
-        from vacancy_generator.records import ComboContext
-        return ComboContext(
-            class_label="Mg1", combo_index=1, combo=(0,), canonical_combo=(0,),
-            combo_hash="abc123", removed_species=["Mg"],
-            removed_frac_coords=[[0.25, 0.25, 0.25]], vacancy_topology="single",
-            scaling=(1, 1, 1),
-        )
-
     def test_metadata_records_still_serialise_to_csv(self, tmp_path):
         from vacancy_generator.io import build_base_record, save_metadata_csv
         records = [
-            build_base_record(self._combo_context(), poscar_name="foo.vasp",
+            build_base_record(combo_context(), poscar_name="foo.vasp",
                               extxyz_name=None)
         ]
         path = str(tmp_path / "metadata.csv")
@@ -301,7 +297,7 @@ class TestSerialiserWideningRegression:
 
     def test_metadata_records_still_serialise_to_json(self, tmp_path):
         from vacancy_generator.io import build_base_record, save_json
-        record = build_base_record(self._combo_context(), poscar_name="foo.vasp",
+        record = build_base_record(combo_context(), poscar_name="foo.vasp",
                                    extxyz_name=None)
         path = str(tmp_path / "record.json")
         save_json(record, path)

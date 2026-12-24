@@ -102,7 +102,7 @@ come from the `.json` file the generator writes into each structure folder:
 |---|---|
 | `path_family` | `migration_target_family` |
 | `path_index` | `path_index` |
-| `image_index` | `image_index` (missing for unrattled images, see `todo/numerical_core.md`) |
+| `image_index` | `image_index` (written for unrattled images too since 2026-12-23) |
 | `path_fraction` | `path_fraction` |
 | `moving_atoms` | `migration_source_indices` |
 | `saddle_sign` | `saddle_sign` |
@@ -115,6 +115,62 @@ Metadata. New column `rattling_seed`, so a rattled structure can be reproduced. 
 holds a list, because the generator seeds each structure with several numbers. For
 migration images: `[sampling_seed, combo_index, path_index, image_index, seed_index]`.
 The seeded and mlip modes create their seeds differently; their format is open.
+Filled for rattled migration rows since 2026-12-23 (it stayed NULL while the generator
+didn't write `sampling_seed` and `image_index`); NULL for unrattled rows.
+
+The seed alone is not enough: `summary.json`, and so `generation_parameters` of the set,
+also holds the rattling parameters `perturb_radius_A`, `min_rattle_A`, `max_rattle_A`,
+`distance_filter_scale` and `distance_filter_floor_A` (the interactive run also
+`rattle_all`; all `null` if the run doesn't rattle). A test rebuilds a rattled
+structure from `rattling_seed` and these values.
+
+### Sampling seed per structure (2026-12-23)
+Metadata. New column `sampling_seed INTEGER`: the `sampling_seed` of the run that
+wrote the structure, on every row, rattled or not. The generator writes it to every
+`.json` file and to `summary.json`. In the `.inp` it is an integer `0 <= seed < 2**63`,
+which fits the column; it defaults to 42 (`DEFAULT_SAMPLING_SEED` in `config.py`) if
+the key or the `[migration]` section is missing. The interactive prompt also offers 42.
+
+- Default instead of required (user decision, later on 2026-12-23): the seed is not
+  important enough to make users state it. Forgetting it is fine, because the value
+  used is recorded anyway (`summary.json`, every `.json` file, this column). A
+  non-integer, negative or too large value is still an error.
+- Difference to `rattling_seed`: `sampling_seed` is the run's master seed, chosen in
+  the `.inp`. `rattling_seed` is the SeedSequence key `[sampling_seed, combo_index,
+  path_index, image_index, seed_index]` derived from it for each rattled structure, so
+  each structure gets independent noise. Both are kept, because `combo_index` and
+  `seed_index` are no database columns, so `rattling_seed` can't be rebuilt from the
+  other columns.
+
+- Reason for per structure, not per set: one run is one set now, but a set may later
+  be extended by runs with other seeds (`todo/database.md`). A column on the set would
+  then be wrong for part of the rows.
+- It overlaps with the first element of `rattling_seed`. Kept anyway, because
+  `rattling_seed` is NULL for unrattled rows and its format for the seeded/mlip modes
+  is open.
+- Registering refuses a tree whose `.json` files hold another seed than `summary.json`
+  (left over from an earlier run).
+- A database without the column is reported as outdated; there is no migration.
+
+### Symmetry multiplicity (2026-12-24)
+Metadata. New column `symmetry_multiplicity INTEGER` (`NULL` or `>= 1`): with the
+generator option `symmetry_reduction`, the number of symmetry-equivalent path
+structures a written one stands for, itself included. For an image at path
+parameter t: the size of its hop class (only enumerated hops count) times the size of
+the orbit of t under the path's time group (1 at a fixed point such as the midpoint).
+Rattled copies carry their image's value; the rattled copies of a start image carry
+class size × orbit size of t = 0, plus the class size again if the end image was
+skipped (end ≡ start). NULL without the option and for base structures. It comes from
+the `.json` file like the path columns. Databases without the column are outdated.
+`path_t_max` (end of the written segment) is only in the metadata and `summary.json`;
+the database already holds the actual t in `path_fraction`.
+
+- Reason: a reduced set leaves out equivalent structures; the multiplicity keeps the
+  information, e.g. for weighting in training later (user decision 2026-12-24:
+  metadata and column).
+- It does not count the symmetry-equivalent vacancy combinations (they were reduced
+  before, as always) nor pairings dropped by `max_assignments`.
+- A database without the column is reported as outdated; there is no migration.
 
 ### The structure hash (7)
 `structure_hash` is computed by `vacancy_generator/structure_hash.py`:
@@ -295,7 +351,9 @@ anew.
 
 ### Decision
 One SLURM job per structure, as in vasp_pipeline. Reasons: no per-user limit, and the
-example needs 349 jobs (1060 with all path families) of roughly half an hour each
+example needs 63 jobs with `symmetry_reduction` (2026-12-24), 289 without it (direct
+paths only, since the bug 6 fix of 2026-12-23; 349 before that fix, 1060 with all path
+families) of roughly half an hour each
 (`example_files/4x4x4`: 1641 s on 24 cores for the 56-atom cell), far below
 `MaxJobCount`. An array would not lower the per-user count anyway (each task counts as a
 job on most clusters), is limited to 1001 tasks, and would need `<array>_<task>` ids, a
@@ -307,6 +365,94 @@ Optional (default: submit everything). Each call submits only as many as are nee
 bring the set's queued + running jobs up to N, so repeated calls (by hand or cron) work
 like an array's `%N` throttle. Use: first tests (`--max-jobs 1`), fair share, courtesy
 to other users.
+
+## Symmetry reduction (2026-12-24)
+Generator option `[migration] symmetry_reduction` (default `false`) with
+`symmetry_tolerance_A` (default 0.1 Å). Details in `README_inputfile.md`, "Symmetry
+reduction"; code in `vacancy_generator/migration_symmetry.py`, `_plan_migration_paths`
+/ `_write_migration_paths` in `vacancy_generator/main.py` and
+`StructureDuplicateFilter` in `vacancy_generator/symmetry.py`. This replaces a first
+version of the same day that merged single images by tolerance (user decision: no
+halving or dropping of images; the path itself is reduced by symmetry).
+
+### An option, off by default
+With `false` the POSCARs, folders and rattled copies are byte-identical to the code
+before the feature (checked); metadata and `summary.json` only gain new keys/columns.
+Reason: the user wants to choose between no symmetry and both checks; the example
+input sets it to `true`.
+
+### Planned before writing, verified while writing
+1. Before anything is written, all pairings are enumerated (bound 10,000, error before
+   any structure folder) and the paths are reduced. Hops are grouped into classes
+   under the operations that keep the vacancy set (index orbits). Two classes are also
+   merged when an operation maps one hop's curve reversed onto the other (e.g. a screw
+   axis or glide plane; tested in P4_1). `max_assignments` is applied to the merged
+   classes, so it counts inequivalent pairings only.
+2. While writing, the structure checks only verify (see below). They never merge or
+   drop single images.
+
+Reason: the reduction should follow from the symmetry, not from a tolerance that
+happens to catch near-duplicates.
+
+### Equivalent paths are defined by the symmetry operation
+The saddle bump direction and the pocket point come from a per-hop heuristic that
+does not follow the symmetry: the 4 equivalent hops of the example differed by
+0.01–0.15 Å. So the path of an equivalent hop is defined as the symmetry image of the
+representative's path, bump and pocket point included (user decision: symmetric
+bump). The representative is built as before, so its structures stay byte-identical.
+A whole path is dropped only if it maps completely onto a kept path (forward or
+reversed).
+
+### Path reduction is a general symmetry check
+Not a hard-coded half (user decision): a path may be reducible to a half, to a third
+or less, or not at all. Every operation that maps the hop's (vacancy, source) pairs
+onto themselves with vacancy and source swapped induces t → 1 − t; it counts only if
+it also maps the curve (bump and pocket point included) onto itself. The verified
+maps form a group; the smallest segment [0, t_max] whose images cover [0, 1] is
+written, with the `path_images` points spread over it. Not enough symmetry (one-sided
+bump, inequivalent endpoints, an environment that breaks the reversal): t_max = 1, no
+reduction. For one hop only reversals exist (the path ends must map onto the path
+ends). Shifts t → t + b (multi-hop paths) are not implemented yet (NotImplementedError,
+`todo/numerical_core.md`).
+
+### Structure checks only verify
+With `symmetry_tolerance_A`, unrelaxed, site by site:
+- A reduced path must map onto the rest: the operation image of image t must match
+  the built image at g(t). If not, the full path is written (counted in
+  `migration_path_reductions_unverified`).
+- The start image (fraction 0) is the vacancy structure, identical to the base. With
+  a base written it gets no folder; the base gets a note instead (metadata `notes`,
+  database column `ml_training_configuration.notes`, which already existed; user
+  decision: a note, not a new column). Without base structures the start image is
+  written once per combination, with a note listing the paths. Its rattled copies are
+  kept for every kept path: they are different random structures near the vacancy
+  (user decision).
+- The end image (fraction 1) and its rattled copies are skipped only when the check
+  confirms end ≡ start (user decision: skip only after symmetry is shown).
+
+### Tolerance as an input, default 0.1 Å
+`symmetry_tolerance_A` is the largest per-site distance (finite, > 0; for the
+start/end check converted to `StructureMatcher`'s `stol = tol / (V/N)^(1/3)`). Reason
+for 0.1 Å (user decision): not to overfit. A warning is printed if it exceeds half the
+smallest step between neighbouring images (example: 0.687 Å). The hash shortcut is
+used only for tolerances of at least 0.02 Å, the hash's own precision.
+
+### Example
+`input_files/POSCAR` spinel, `Mg:1`, `direct`, 4 hops at 4.807 Å, `path_images = 8`,
+`seeds_per_image = 8`. With `saddle_shift = 0.15` (the `.inp`): 63 structures; the
+one-sided bump breaks the reversal, so no path reduction (1 of 4 hops, images 1–6 with
+8 seeds each, end skipped, 8 start seeds; multiplicity 4, start seeds 8). With
+`saddle_shift = 0`: 72 (t_max = 0.5, images at k/14, multiplicity 8, saddle 4). Option
+off: 289.
+
+### Multiplicity per structure
+See "Symmetry multiplicity" above (user decision: metadata and database column).
+
+### Not part of this
+- Similarity of structures after the calculations (e.g. SOAP, energies) stays a
+  separate, later step; these checks only verify the symmetry reduction.
+- Duplicates across vacancy combinations, multi-hop paths and the other open points
+  are in `todo/numerical_core.md`.
 
 ## Testing the whole pipeline without a cluster (2026-12-23)
 `tests/pipeline_simulation.py` runs generation, registration, submission and collection

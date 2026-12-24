@@ -43,6 +43,9 @@ class ComboContext:
     removed_frac_coords: List[list]
     vacancy_topology: str
     scaling: Tuple[int, int, int]
+    # Seed of the generation run (constant for the whole run, written to every
+    # record); None only where a caller has no run seed.
+    sampling_seed: Optional[int] = None
 
     def common_fields(self) -> Dict[str, Any]:
         """Return the metadata fields common to every record for this combo."""
@@ -57,6 +60,7 @@ class ComboContext:
             "vacancy_topology": self.vacancy_topology,
             "n_removed_total": len(self.combo),
             "supercell_scaling": list(self.scaling),
+            "sampling_seed": self.sampling_seed,
         }
 
 
@@ -86,7 +90,11 @@ class MetadataRecord:
     distance_filter_passed: bool
     distance_filter_reason: str
     seed_index: Optional[int] = None
+    sampling_seed: Optional[int] = None
     dataset_type: str = "unassigned"
+    # Free-text remark (e.g. which path start images a base structure stands for);
+    # goes into ml_training_configuration.notes.
+    notes: Optional[str] = None
 
     def to_dict(self) -> dict:
         """Flatten to a numpy-free dict for CSV/JSON serialisation."""
@@ -119,6 +127,12 @@ class MigrationRecord(BaseRecord):
     migration_source_indices: Optional[List[int]] = None
     migration_vacancy_indices: Optional[List[int]] = None
     saddle_sign: Optional[int] = None
+    # With [migration] symmetry_reduction: how many enumerated structures this one
+    # stands for (itself included, see migration_symmetry.py); None without it.
+    symmetry_multiplicity: Optional[int] = None
+    # With symmetry_reduction: end of the path segment the images are spread over
+    # (1 = whole path; 0.5 = path reduced by its reversal symmetry); None without it.
+    path_t_max: Optional[float] = None
 
 
 @dataclass(kw_only=True)

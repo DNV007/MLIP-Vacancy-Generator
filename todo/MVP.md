@@ -41,24 +41,36 @@ every decision and design:
 - Schema changes to the ML tables go into `standalone_database/` now and into
   `phd_database`'s schema at the integration.
 
-## What is left for the MVP (proposal 2026-12-22, status 2026-12-23)
+## What is left for the MVP (proposal 2026-12-22, status 2026-12-24)
 
-Next (2026-12-24): the open generator bugs below (3, 6, 5, 8, 9), then the first real test.
+Next (2026-12-24): the first real test on JUSTUS 2 (last open item below). Bugs 3 and 5
+are done.
 
 From `numerical_core.md`, because the example input is affected:
 
 - [x] 2. Atoms in POTCAR order: checked, not sorted (part of the DFT-input check below)
-- [ ] 3. Unrattled path images skip the distance filter
-- [ ] 6. `hop_cutoff` fallback: with `hop_cutoff = 4.0` and a 4.81 Å nearest Mg-Mg
-  distance, the example falls back to all Mg and includes a 7.85 Å hop that comes to
-  1.44 Å of another atom (together with 3). Fix the fallback, or set `hop_cutoff` above
-  4.81 Å in the example input
-- [ ] 5. Exact duplicates: in the example (349 structures) the first image of each of
-  the 5 paths equals the unperturbed vacancy structure, so 5 are redundant
+- [x] 3. Unrattled path images skip the distance filter (fixed 2026-12-24): every
+  unrattled image and base is checked; a failing one gives a warning ("the DFT
+  calculation may crash"), is not written and its rattled copies are skipped. The
+  example gives no warning (closest contact 2.34 Å, Mg-Se limit 1.46 Å)
+- [x] 6. `hop_cutoff` fallback (fixed 2026-12-23): without an atom within `hop_cutoff`
+  only the nearest shell is used, with a warning. The example now has 4 tet-oct-tet hops
+  per vacancy (4 Mg at 4.807 Å); the 7.85 Å hop that came to 1.44 Å of another atom is
+  gone
+- [x] 5. Exact duplicates (solved 2026-12-24 with `[migration] symmetry_reduction = true`,
+  which the example input sets; redesigned the same day): symmetry-equivalent hops are
+  written once, a path is reduced only as far as its symmetry allows (a general check,
+  no fixed half), the start image is noted on the base instead of written again, and
+  the end image is skipped when it is verified equal to the start. The structure checks
+  (tolerance 0.1 Å) only verify. The example gives 63 structures instead of 289 (1 base
+  + 6 images x (1 + 8 seeds) + 8 rattled copies of the start image; the one-sided bump
+  allows no path reduction; 72 with `saddle_shift = 0`). With the option off the
+  duplicates are still written (289 structures, 4 start images equal to the base)
 - [x] 4. Stale KPOINTS: a run with [dft_setup] or [database] now refuses an output folder
   that already holds structure folders or staged files
-- [ ] 8. `image_index` missing for unrattled path images (needed by the database)
-- [ ] 9. `sampling_seed` not saved (needed for `rattling_seed` in the database)
+- [x] 8. `image_index` missing for unrattled path images (fixed 2026-12-23)
+- [x] 9. `sampling_seed` not saved (fixed 2026-12-23: read from the .inp, default 42; written to
+  every record, summary.json and the new column `sampling_seed`; `rattling_seed` filled)
 
 New (2026-12-22, adapted from vasp_pipeline's `core/precheck.py`):
 
@@ -85,20 +97,25 @@ From `TODO.txt`:
 - [x] Whole-pipeline simulation on a fake cluster (2026-12-23,
   `tests/pipeline_simulation.py`): real POTCAR/INCAR/KPOINTS from `example_files/4x4x4`,
   generation -> DB -> submit rounds -> fake VASP -> collect_result; all checks pass
-  (79 structures by default, 349 with `--full`). No bugs found.
+  (63 structures by default with `symmetry_reduction`, ~4 min, mostly the submit rounds;
+  289 with `--full`, the option off; 65 / 289 before the symmetry reduction, 79 / 349
+  before the fix of 6). No bugs found.
 - [ ] First real test: INCAR from `example_files/4x4x4` with `ICHARG = 2` (ICHARG = 1 is
   rejected: the folders have no CHGCAR), `[slurm]` for JUSTUS 2, `submit --max-jobs 1`,
   row checked in the database. Check there: that `module` works inside the batch job
   (not testable locally), the wall time (rattled cells lose the symmetry: ~36 instead of
   10 irreducible k-points, estimated ~50 min on 48 cores vs. 27 min on 24 cores for the
-  perfect cell), NCORE/KPAR for 48 cores. Then the whole example run.
+  perfect cell), NCORE/KPAR for 48 cores. Then the whole example run: 63 single points,
+  ~63 x 50 min = ~53 h of job time on 48 cores each.
   Before the whole run decide: LORBIT = 11 / NEDOS = 3000 / EMIN / EMAX write ~67 MB per
-  single point (vasprun.xml 35 MB, DOSCAR 20 MB, PROCAR 12 MB), ~23.5 GB for 349; not
+  single point (vasprun.xml 35 MB, DOSCAR 20 MB, PROCAR 12 MB), ~4.2 GB for 63 (~19.4 GB
+  for 289 without the symmetry reduction); not
   needed for training data. ISIF = 3 is harmless with NSW = 0 (ISIF = 2 cleaner).
 
 Already done: structure generation, folder per structure, file input, schema, database
 writer (`register`, `collect_result`), environment scripts, DFT-input check, job
-submission, whole-pipeline simulation.
+submission, whole-pipeline simulation, symmetry reduction of migration paths, distance
+filter on unrattled images and bases.
 
 ## Not part of the MVP
 

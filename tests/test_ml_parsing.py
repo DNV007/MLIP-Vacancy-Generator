@@ -6,7 +6,9 @@ The first sections are the tests of the copied modules, ported from
 vasp_pipeline/tests (convergence_calcs, commit c595414) with only the import paths,
 logger names and patch targets changed (core.x → vacancy_generator.ml_database.x) and helpers renamed where
 two source files used the same name (outcar() → cost_outcar() / force_outcar(); the
-vasp_version headers → VV_HEADER_*). Left out: everything that needs the
+vasp_version headers → VV_HEADER_*). The slurm tests are shortened: one patch helper
+(mock_run) and job script fixture, the squeue codes and sacct states parametrized
+(same cases and assertions as the original). Left out: everything that needs the
 vasp_pipeline database or its stage packages (collect_result, record_vasp_version,
 set_calc_cost, the job-template --no-requeue check).
   test_cost.py          parse_cores ... calculation_cost / cost_of_dir
@@ -30,6 +32,7 @@ from unittest.mock import MagicMock, patch
 import h5py
 import numpy as np
 import pytest
+from helpers import NISE_LATTICE, OUTCAR_EXAMPLE, POSCAR_PATH
 from pymatgen.core import Lattice, Structure
 
 from vacancy_generator.ml_database import slurm
@@ -641,14 +644,23 @@ def _both(squeue_proc, sacct_proc):
     return [squeue_proc, sacct_proc]
 
 
+def mock_run(**kwargs):
+    """Patch subprocess.run inside the slurm module (return_value / side_effect)."""
+    return patch("vacancy_generator.ml_database.slurm.subprocess.run", **kwargs)
+
+
+@pytest.fixture
+def script(tmp_path) -> Path:
+    path = tmp_path / "vasp.job"
+    path.write_text("#!/bin/bash\n")
+    return path
+
+
 # ── Submit ────────────────────────────────────────────────────────────────────
 
 class TestSubmitJob:
-    def test_returns_job_id(self, tmp_path):
-        script = tmp_path / "vasp.job"
-        script.write_text("#!/bin/bash\n")
-
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("12345\n")) as mock:
+    def test_returns_job_id(self, script):
+        with mock_run(return_value=_proc("12345\n")) as mock:
             jid = submit_job(script)
 
         assert jid == 12345
@@ -657,62 +669,44 @@ class TestSubmitJob:
         assert "--parsable" in cmd
         assert str(script) in cmd
 
-    def test_strips_cluster_name_from_parsable_output(self, tmp_path):
-        script = tmp_path / "vasp.job"
-        script.write_text("#!/bin/bash\n")
-
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("99999;justus2\n")):
+    def test_strips_cluster_name_from_parsable_output(self, script):
+        with mock_run(return_value=_proc("99999;justus2\n")):
             jid = submit_job(script)
 
         assert jid == 99999
 
-    def test_single_dependency(self, tmp_path):
-        script = tmp_path / "vasp.job"
-        script.write_text("#!/bin/bash\n")
-
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("55555\n")) as mock:
+    def test_single_dependency(self, script):
+        with mock_run(return_value=_proc("55555\n")) as mock:
             submit_job(script, dependency_job_ids=[12345])
 
         cmd = mock.call_args[0][0]
         assert "--dependency=afterok:12345" in cmd
 
-    def test_multiple_dependencies(self, tmp_path):
-        script = tmp_path / "vasp.job"
-        script.write_text("#!/bin/bash\n")
-
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("55555\n")) as mock:
+    def test_multiple_dependencies(self, script):
+        with mock_run(return_value=_proc("55555\n")) as mock:
             submit_job(script, dependency_job_ids=[111, 222, 333])
 
         cmd = mock.call_args[0][0]
         assert "--dependency=afterok:111:222:333" in cmd
 
-    def test_afterany_dependency_type(self, tmp_path):
-        script = tmp_path / "vasp.job"
-        script.write_text("#!/bin/bash\n")
-
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("1\n")) as mock:
+    def test_afterany_dependency_type(self, script):
+        with mock_run(return_value=_proc("1\n")) as mock:
             submit_job(script, dependency_job_ids=[42], dependency_type="afterany")
 
         cmd = mock.call_args[0][0]
         assert "--dependency=afterany:42" in cmd
 
-    def test_no_dependency_flag_when_none(self, tmp_path):
-        script = tmp_path / "vasp.job"
-        script.write_text("#!/bin/bash\n")
-
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("1\n")) as mock:
+    def test_no_dependency_flag_when_none(self, script):
+        with mock_run(return_value=_proc("1\n")) as mock:
             submit_job(script, dependency_job_ids=None)
 
         cmd = mock.call_args[0][0]
         assert not any(arg.startswith("--dependency") for arg in cmd)
         assert "--kill-on-invalid-dep=yes" not in cmd
 
-    def test_dependency_adds_kill_on_invalid_dep(self, tmp_path):
+    def test_dependency_adds_kill_on_invalid_dep(self, script):
         """Failed parent must cancel the child, not leave it DependencyNeverSatisfied."""
-        script = tmp_path / "vasp.job"
-        script.write_text("#!/bin/bash\n")
-
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("1\n")) as mock:
+        with mock_run(return_value=_proc("1\n")) as mock:
             submit_job(script, dependency_job_ids=[42])
 
         cmd = mock.call_args[0][0]
@@ -723,28 +717,19 @@ class TestSubmitJob:
         with pytest.raises(FileNotFoundError):
             submit_job(tmp_path / "nonexistent.job")
 
-    def test_sbatch_nonzero_raises_slurm_error(self, tmp_path):
-        script = tmp_path / "vasp.job"
-        script.write_text("#!/bin/bash\n")
-
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   return_value=_proc(stderr="error: invalid partition specified", returncode=1)):
+    def test_sbatch_nonzero_raises_slurm_error(self, script):
+        with mock_run(return_value=_proc(stderr="error: invalid partition specified",
+                                         returncode=1)):
             with pytest.raises(SlurmError, match="sbatch failed"):
                 submit_job(script)
 
-    def test_sbatch_not_installed_raises_slurm_error(self, tmp_path):
-        script = tmp_path / "vasp.job"
-        script.write_text("#!/bin/bash\n")
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=FileNotFoundError("No such file or directory: 'sbatch'")):
+    def test_sbatch_not_installed_raises_slurm_error(self, script):
+        with mock_run(side_effect=FileNotFoundError("No such file or directory: 'sbatch'")):
             with pytest.raises(SlurmError, match="Command not found"):
                 submit_job(script)
 
-    def test_unparseable_output_raises_slurm_error(self, tmp_path):
-        script = tmp_path / "vasp.job"
-        script.write_text("#!/bin/bash\n")
-
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("not_a_number\n")):
+    def test_unparseable_output_raises_slurm_error(self, script):
+        with mock_run(return_value=_proc("not_a_number\n")):
             with pytest.raises(SlurmError):
                 submit_job(script)
 
@@ -752,116 +737,65 @@ class TestSubmitJob:
 # ── Status — active jobs (squeue) ─────────────────────────────────────────────
 
 class TestJobStatusActive:
-    def test_pending(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("PD\n")):
-            assert job_status(1) == "pending"
-
-    def test_running(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("R\n")):
-            assert job_status(1) == "running"
-
-    def test_completing(self):
-        """CG (completing) counts as running — VASP is still writing output."""
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("CG\n")):
-            assert job_status(1) == "running"
+    @pytest.mark.parametrize("code, expected", [
+        ("PD", "pending"),
+        ("R", "running"),
+        ("CG", "running"),     # completing counts as running: VASP still writes output
+    ])
+    def test_active_code(self, code, expected):
+        with mock_run(return_value=_proc(f"{code}\n")):
+            assert job_status(1) == expected
 
 
 class TestJobStatusSqueueTerminalCodes:
     """Terminal codes appearing in squeue must NOT be reported as 'running'."""
 
-    def test_completed_code_cd(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("CD\n")):
-            assert job_status(1) == "completed"
-
-    def test_cancelled_code_ca(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("CA\n")):
-            assert job_status(1) == "cancelled"
-
-    def test_failed_code_f(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("F\n")):
-            assert job_status(1) == "failed"
-
-    def test_timeout_code_to(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("TO\n")):
-            assert job_status(1) == "failed"
-
-    def test_oom_code(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("OOM\n")):
-            assert job_status(1) == "failed"
-
-    def test_node_fail_code_nf(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("NF\n")):
-            assert job_status(1) == "failed"
-
-    def test_unknown_code_returns_unknown_not_running(self):
-        """Unrecognised squeue codes must not silently map to 'running'."""
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("XY\n")):
-            assert job_status(1) == "unknown"
+    @pytest.mark.parametrize("code, expected", [
+        ("CD", "completed"),
+        ("CA", "cancelled"),
+        ("F", "failed"),
+        ("TO", "failed"),       # timeout
+        ("OOM", "failed"),
+        ("NF", "failed"),       # node fail
+        ("XY", "unknown"),      # unrecognised codes must not silently map to 'running'
+    ])
+    def test_terminal_code(self, code, expected):
+        with mock_run(return_value=_proc(f"{code}\n")):
+            assert job_status(1) == expected
 
 
 # ── Status — finished jobs (sacct fallback) ───────────────────────────────────
 
 class TestJobStatusFinished:
-    def test_completed(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(_squeue_empty(), _sacct("COMPLETED"))):
-            assert job_status(1) == "completed"
-
-    def test_failed(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(_squeue_empty(), _sacct("FAILED"))):
-            assert job_status(1) == "failed"
-
-    def test_timeout_maps_to_failed(self):
-        """Wall-time limit exceeded is a VASP/setup problem, not a cancellation."""
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(_squeue_empty(), _sacct("TIMEOUT"))):
-            assert job_status(1) == "failed"
-
-    def test_node_failure_maps_to_failed(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(_squeue_empty(), _sacct("NODE_FAIL"))):
-            assert job_status(1) == "failed"
-
-    def test_out_of_memory_maps_to_failed(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(_squeue_empty(), _sacct("OUT_OF_MEMORY"))):
-            assert job_status(1) == "failed"
-
-    def test_preempted_maps_to_failed(self):
-        """Preempted jobs lost their result and need resubmission — treated as failed."""
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(_squeue_empty(), _sacct("PREEMPTED"))):
-            assert job_status(1) == "failed"
-
-    def test_cancelled_by_user_maps_to_cancelled(self):
-        """User ran scancel — distinct from VASP crash so orchestrator knows not to retry."""
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(_squeue_empty(), _sacct("CANCELLED"))):
-            assert job_status(1) == "cancelled"
-
-    def test_cancelled_by_dependency_maps_to_cancelled(self):
-        """
-        SLURM reports 'CANCELLED by 0' when DependencyNeverSatisfied.
-        The job itself didn't fail — it was killed because a parent job failed.
-        Mapping to 'cancelled' lets the orchestrator identify knock-on victims.
-        """
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(_squeue_empty(), _sacct("CANCELLED by 0"))):
-            assert job_status(1) == "cancelled"
+    @pytest.mark.parametrize("state, expected", [
+        ("COMPLETED", "completed"),
+        ("FAILED", "failed"),
+        # wall-time limit exceeded is a VASP/setup problem, not a cancellation
+        ("TIMEOUT", "failed"),
+        ("NODE_FAIL", "failed"),
+        ("OUT_OF_MEMORY", "failed"),
+        # preempted jobs lost their result and need resubmission: treated as failed
+        ("PREEMPTED", "failed"),
+        # user ran scancel: distinct from a VASP crash, so the orchestrator does not retry
+        ("CANCELLED", "cancelled"),
+        # 'CANCELLED by 0' = DependencyNeverSatisfied: the job itself did not fail, it
+        # was killed because a parent job failed (a knock-on victim)
+        ("CANCELLED by 0", "cancelled"),
+    ])
+    def test_sacct_state(self, state, expected):
+        with mock_run(side_effect=_both(_squeue_empty(), _sacct(state))):
+            assert job_status(1) == expected
 
     def test_job_not_yet_in_sacct_returns_unknown(self):
         """
         SLURM's accounting DB has a short propagation delay after job submission.
         'unknown' is transient — the orchestrator should retry after a few seconds.
         """
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(_squeue_empty(), _proc(stdout="", returncode=0))):
+        with mock_run(side_effect=_both(_squeue_empty(), _proc(stdout="", returncode=0))):
             assert job_status(1) == "unknown"
 
     def test_sacct_command_fails_returns_unknown(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(
+        with mock_run(side_effect=_both(
                        _squeue_empty(),
                        _proc(stdout="", stderr="sacct: error", returncode=1),
                    )):
@@ -901,7 +835,7 @@ class TestDependencyChainFailure:
                 return _squeue_router(cmd, **kwargs)
             return _sacct_router(cmd, **kwargs)
 
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", side_effect=_side_effect):
+        with mock_run(side_effect=_side_effect):
             assert job_status(parent_id) == "failed"
             assert job_status(child_id) == "cancelled"
 
@@ -912,7 +846,7 @@ class TestDependencyChainFailure:
                 return _squeue_empty()
             return _sacct("COMPLETED")
 
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", side_effect=_side_effect):
+        with mock_run(side_effect=_side_effect):
             assert job_status(1) == "completed"
             assert job_status(2) == "completed"
 
@@ -921,7 +855,7 @@ class TestDependencyChainFailure:
 
 class TestCancelJob:
     def test_cancel_success(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc()) as mock:
+        with mock_run(return_value=_proc()) as mock:
             cancel_job(12345)
 
         cmd = mock.call_args[0][0]
@@ -930,16 +864,14 @@ class TestCancelJob:
 
     def test_cancel_already_finished_is_noop(self):
         """scancel on a completed job returns 'Invalid job id' — should not raise."""
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   return_value=_proc(
+        with mock_run(return_value=_proc(
                        stderr="scancel: error: Kill job error on job id 9999: Invalid job id",
                        returncode=1,
                    )):
             cancel_job(9999)  # must not raise
 
     def test_cancel_unexpected_error_raises(self):
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   return_value=_proc(
+        with mock_run(return_value=_proc(
                        stderr="scancel: fatal: network connection failure",
                        returncode=1,
                    )):
@@ -959,8 +891,7 @@ class TestSacctLiveStates:
     ])
     def test_live_state_while_squeue_times_out(self, state, expected):
         squeue_down = _proc(stderr="slurm_load_jobs error: Socket timed out", returncode=1)
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(squeue_down, _sacct(state))):
+        with mock_run(side_effect=_both(squeue_down, _sacct(state))):
             assert job_status(1) == expected
 
     @pytest.mark.parametrize("squeue", [
@@ -969,13 +900,12 @@ class TestSacctLiveStates:
     ])
     def test_stale_live_record_is_unknown(self, squeue):
         """squeue answered without the job: a RUNNING sacct record is stale."""
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run",
-                   side_effect=_both(squeue, _sacct("RUNNING"))):
+        with mock_run(side_effect=_both(squeue, _sacct("RUNNING"))):
             assert job_status(1) == "unknown"
 
     def test_special_exit_is_pending(self):
         """SE = requeued and held: still in the queue, must not be re-submitted."""
-        with patch("vacancy_generator.ml_database.slurm.subprocess.run", return_value=_proc("SE\n")):
+        with mock_run(return_value=_proc("SE\n")):
             assert job_status(1) == "pending"
 
 
@@ -1114,7 +1044,7 @@ class TestVaspRunLines:
 # New tests: the real example OUTCAR (VASP 6.6.1, Ni12Se8 slab, 20 atoms, NSW = 0)
 # ══════════════════════════════════════════════════════════════════════════════
 
-EXAMPLE_OUTCAR = Path(__file__).resolve().parent.parent / "example_files" / "OUTCAR_example"
+EXAMPLE_OUTCAR = OUTCAR_EXAMPLE
 
 # Last "in kB" line of the example (line ~25604), VASP order XX YY ZZ XY YZ ZX
 EXAMPLE_KB = (-15.97488, -16.36165, -6.35581, 4.14452, 0.80305, -2.47689)
@@ -1330,9 +1260,7 @@ class TestNpyBytes:
 # ── HDF5 structures ───────────────────────────────────────────────────────────
 
 def _ni_se_structure() -> Structure:
-    lattice = Lattice([[5.945795683, 0.0, 0.0],
-                       [-8.918693524, 3.014597281, 0.0],
-                       [0.0, 0.0, 29.631476309]])
+    lattice = Lattice(NISE_LATTICE)
     rng = np.random.default_rng(1)
     species = ["Ni"] * 3 + ["Se"] * 2 + ["Ni"]        # not grouped: order must survive
     return Structure(lattice, species, rng.random((6, 3)))
@@ -1385,7 +1313,7 @@ class TestStructureHdf5:
             structure_to_hdf5_bytes(structure)
 
     def test_example_poscar_round_trip(self):
-        poscar = Path(__file__).resolve().parent.parent / "vacancy_generator" / "POSCAR"
+        poscar = POSCAR_PATH
         if not poscar.is_file():
             pytest.skip("vacancy_generator/POSCAR not present")
         structure = Structure.from_file(poscar)

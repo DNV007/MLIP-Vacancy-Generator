@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import sys
-import textwrap
 from pathlib import Path
 
 import pytest
+from helpers import POSCAR_PATH, fake_potcar, write_inp, write_inputs
 from pymatgen.core import Lattice, Structure
 
 from vacancy_generator import migration_runner
@@ -25,16 +25,11 @@ from vacancy_generator.vasp_files import (
     read_incar_text,
 )
 
-REPO = Path(__file__).resolve().parent.parent
-POSCAR_PATH = REPO / "vacancy_generator" / "POSCAR"     # Mg8 Sc16 Se32
 
 
 def _potcar(*elements: str) -> bytes:
     """POTCAR headers as in a real POTCAR (one block per element)."""
-    return "".join(
-        f"  PAW_PBE {el} 13Apr2007\n   VRHFIN ={el.split('_')[0]}: p6s2\n"
-        f"   TITEL  = PAW_PBE {el} 13Apr2007\n   POMASS =   24.305; ZVAL   =    8.000\n"
-        for el in elements).encode()
+    return fake_potcar(*elements, realistic=True).encode()
 
 
 MGSCSE = _potcar("Mg_pv", "Sc_sv", "Se")
@@ -44,9 +39,16 @@ def _inputs(incar: str = "ENCUT = 520\n", potcar: bytes = MGSCSE) -> SinglePoint
     return SinglePointInputs(incar=incar.encode(), potcar=potcar, kpoints=b"mesh")
 
 
-@pytest.fixture(scope="module")
-def spinel() -> Structure:
-    return Structure.from_file(str(POSCAR_PATH))
+@pytest.fixture
+def spinel(poscar_structure) -> Structure:
+    """vacancy_generator/POSCAR, Mg8 Sc16 Se32 (conftest.py; not to be modified)."""
+    return poscar_structure
+
+
+def _alternating(a: float, species=("Mg", "Se", "Mg", "Se")) -> Structure:
+    """4 atoms in species blocks of one atom each (by default Mg Se Mg Se)."""
+    return Structure(Lattice.cubic(a), list(species),
+                     [[0, 0, 0], [0.5, 0, 0], [0, 0.5, 0], [0, 0, 0.5]])
 
 
 def _problems(exc_info) -> list[str]:
@@ -83,8 +85,7 @@ class TestParsers:
         assert poscar_species(p) == (None, [1, 1])
 
     def test_species_blocks_mixed(self):
-        s = Structure(Lattice.cubic(5.0), ["Mg", "Se", "Mg", "Se"],
-                      [[0, 0, 0], [0.5, 0, 0], [0, 0.5, 0], [0, 0, 0.5]])
+        s = _alternating(5.0)
         assert species_blocks(s) == [("Mg", 1), ("Se", 1), ("Mg", 1), ("Se", 1)]
 
 
@@ -114,8 +115,7 @@ class TestPotcar:
             check_dft_inputs(_inputs(potcar=b"  \n"), spinel, {"Mg": 1})
 
     def test_mixed_species_blocks(self):
-        s = Structure(Lattice.cubic(8.0), ["Mg", "Se", "Mg", "Se"],
-                      [[0, 0, 0], [0.5, 0, 0], [0, 0.5, 0], [0, 0, 0.5]])
+        s = _alternating(8.0)
         assert check_dft_inputs(_inputs(potcar=_potcar("Mg", "Se", "Mg", "Se")), s,
                                 {"Se": 1}) == []
         with pytest.raises(DftInputError, match="Mg Se do not match.*Mg Se Mg Se"):
@@ -262,16 +262,14 @@ class TestMagmom:
             check_dft_inputs(_inputs(f"{flag}\nMAGMOM = 55*0\n"), spinel, {"Mg": 1})
 
     def test_mixed_blocks_message(self):
-        s = Structure(Lattice.cubic(8.0), ["Mg", "Se", "Mg", "Se"],
-                      [[0, 0, 0], [0.5, 0, 0], [0, 0.5, 0], [0, 0, 0.5]])
+        s = _alternating(8.0)
         inputs = _inputs("ISPIN = 2\nMAGMOM = 4*0\n", potcar=_potcar("Mg", "Se", "Mg", "Se"))
         with pytest.raises(DftInputError, match=r"needs 3 values \(Mg 1, Se 2 in total; "
                                                 "the removed atoms come from different"):
             check_dft_inputs(inputs, s, {"Mg": 1})
         # removed species only in one block: per-block counts
         inputs = _inputs("ISPIN = 2\nMAGMOM = 4*0\n", potcar=_potcar("Mg", "Se", "Mg", "Se"))
-        s2 = Structure(Lattice.cubic(8.0), ["Mg", "Mg", "Se", "Mg"],
-                       [[0, 0, 0], [0.5, 0, 0], [0, 0.5, 0], [0, 0, 0.5]])
+        s2 = _alternating(8.0, ("Mg", "Mg", "Se", "Mg"))
         with pytest.raises(DftInputError, match=r"needs 3 values \(Mg 2, Mg 1\)"):
             check_dft_inputs(inputs, s2, {"Se": 1})
 
@@ -343,34 +341,23 @@ class TestWrittenStructures:
 
 def _run_files(tmp_path: Path, potcar: bytes = MGSCSE, incar: str = "ENCUT = 520\n",
                database: bool = False, poscar: Path = POSCAR_PATH,
-               extra: str = "", seeds: int = 1) -> tuple[Path, Path]:
-    inputs = tmp_path / "inputs"
-    inputs.mkdir(parents=True)
-    (inputs / "INCAR").write_text(incar)
-    (inputs / "POTCAR").write_bytes(potcar)
-    (inputs / "KPOINTS").write_text("mesh")
+               supercell: dict | None = None, seeds: int = 1) -> tuple[Path, Path]:
+    inputs = write_inputs(tmp_path / "inputs", INCAR=incar, POTCAR=potcar)
     out = tmp_path / "out"
-    db = ""
+    sections = {
+        "structure": {"poscar_file": poscar},
+        "defect": {"recipe": "Mg:1"},
+        "migration": {"sampling_seed": 42, "target_family": "direct", "max_assignments": 1,
+                      "path_images": 3, "seeds_per_image": seeds},
+        "output": {"output_dir": out},
+        "dft_setup": {"input_dir": inputs},
+    }
     if database:
-        db = (f"[database]\nenabled = true\ndb_path = {tmp_path / 'ml.db'}\n"
-              "set_name = s\nauthor = tester\n")
-    inp = tmp_path / "run.inp"
-    inp.write_text(textwrap.dedent(f"""\
-        [structure]
-        poscar_file = {poscar}
-        [defect]
-        recipe = Mg:1
-        [migration]
-        target_family = direct
-        max_assignments = 1
-        path_images = 3
-        seeds_per_image = {seeds}
-        [output]
-        output_dir = {out}
-        [dft_setup]
-        input_dir = {inputs}
-        """) + db + extra)
-    return inp, out
+        sections["database"] = {"enabled": "true", "db_path": tmp_path / "ml.db",
+                                "set_name": "s", "author": "tester"}
+    if supercell:
+        sections["supercell"] = supercell
+    return write_inp(tmp_path / "run.inp", sections), out
 
 
 class TestRunner:
@@ -461,14 +448,14 @@ class TestRunner:
         poscar = tmp_path / "POSCAR"
         Structure(Lattice.cubic(3.0), ["Mg", "Se"],
                   [[0, 0, 0], [0.5, 0.5, 0.5]]).to(fmt="poscar", filename=str(poscar))
-        supercell = "[supercell]\nenabled = true\nmin_length = 5.0\nmax_atoms = 20\n"
+        supercell = {"enabled": "true", "min_length": 5.0, "max_atoms": 20}
         potcar = _potcar("Mg_pv", "Se")
-        bad, _ = _run_files(tmp_path / "a", potcar=potcar, poscar=poscar, extra=supercell,
+        bad, _ = _run_files(tmp_path / "a", potcar=potcar, poscar=poscar, supercell=supercell,
                             incar="ISPIN = 2\nMAGMOM = 1*0.6 1*0\n", seeds=0)
         with pytest.raises(DftInputError, match=r"needs 15 values \(Mg 7, Se 8\)"):
             migration_runner.run_migration_from_config(str(bad))
         good, out = _run_files(tmp_path / "b", potcar=potcar, poscar=poscar,
-                               extra=supercell, incar="ISPIN = 2\nMAGMOM = 7*0.6 8*0\n",
+                               supercell=supercell, incar="ISPIN = 2\nMAGMOM = 7*0.6 8*0\n",
                                seeds=0)
         migration_runner.run_migration_from_config(str(good))
         folders = structure_folders(out)

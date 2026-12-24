@@ -61,12 +61,14 @@ python tests/simulation.py
 
 # Whole standalone pipeline on a fake cluster (real POTCAR/INCAR/KPOINTS from
 # example_files/4x4x4, ICHARG changed to 2; generation, DB, submit rounds, fake VASP,
-# collect_result, checks). ~4.5 min; --full = the example's 349 structures (~16 min),
-# --keep keeps the temp folder
+# collect_result, checks). Default: the example as it is (symmetry_reduction = true,
+# 63 structures, ~4 min, mostly the submit rounds); --full = symmetry_reduction = false
+# (289 structures), --keep keeps the temp folder
 python tests/pipeline_simulation.py
 
-# Lint (ruff is used in this repo, no committed config — defaults apply)
-ruff check vacancy_generator/
+# Lint (ruff, no committed config — defaults apply). The plain check reports many
+# UP findings from older code; the pyflakes rules are clean:
+ruff check --select F vacancy_generator tests
 ```
 
 Environments: `python_dependencies/create_conda_env.sh` (conda-forge) and
@@ -78,14 +80,40 @@ export), `dscribe` (enables SOAP-based diversity pruning), `h5py` (needed only
 by `ml_database/`, i.e. when `[database]` is enabled). Availability is
 probed once in `_compat.py` (`ASE_ADAPTOR_AVAILABLE`, `ASE_IO_AVAILABLE`,
 `DSCRIBE_AVAILABLE`) and checked everywhere else instead of re-importing.
+`dscribe` does not import in the ASE env (its Numba needs NumPy <= 2.4, the env has
+2.5), so the SOAP path is only tested with a stub.
 
 `pytest tests/ -q`, `python tests/simulation.py` and `python tests/pipeline_simulation.py`
-are green (559 tests pass; all 3 simulation cases complete; all pipeline checks pass). If you change the `build_*_record`
-signatures in `io.py` or the `MetadataRecord`/`ComboContext` shape in
-`records.py` again, both test files construct records via
-`ComboContext(...)` + attribute access (`record.record_type`, not
-`record["record_type"]`) and will need matching updates — this bit us once
-already when the `ComboContext` refactor landed without touching the tests.
+are green (695 tests pass; all 3 simulation cases complete; all pipeline checks pass).
+Shared test code: `tests/helpers.py` (paths `REPO`/`POSCAR_PATH`/`OUTCAR_EXAMPLE`/
+`INPUT_DIR`, `fake_potcar`, `write_inputs`, `write_inp`, `combo_context`, `query`/
+`execute`; stdlib-only at import) and `tests/conftest.py` (session fixture
+`poscar_structure`); single test files still run on their own. `tests/simulation.py`
+calls the real entry points (`main._write_structures`,
+`migration_runner.run_migration_from_config`) and checks their written output (~8 s; own `_require`, not
+`assert`). If you change the `build_*_record` signatures in `io.py` or the
+`MetadataRecord`/`ComboContext` shape in `records.py`, update `helpers.combo_context`
+and the attribute access in the tests (`record.record_type`, not `record["record_type"]`).
+
+## Workflow for every code change
+
+Use agents for each step (user decision 2026-12-23):
+
+1. **Pre-review**: an agent reads the affected code and the plan, and lists the files
+   to change, open questions, risks and the tests needed. Open decisions go to the
+   user before implementing.
+2. **Implementation**: an agent implements the agreed plan, including tests.
+3. **Review**: a separate agent reviews the diff (correctness, edge cases, closeness
+   to vasp_pipeline, CLAUDE.md rules). The findings are fixed, then reviewed again
+   if needed.
+4. **Testing**: all test files in parallel, plus `tests/simulation.py` and
+   `tests/pipeline_simulation.py` (see Commands; `PYTHONDONTWRITEBYTECODE=1`,
+   `-p no:cacheprovider`).
+5. **Documentation**: once everything is green, update `README*.md`, `CLAUDE.md`,
+   `documentation/` (decisions and their reasons) and `todo/` (close or change the
+   items).
+
+The user commits; never commit or push without being asked.
 
 ## Architecture
 
@@ -117,6 +145,9 @@ the config points to. `[dft_setup]` becomes an `Optional[DftSetup]` holding only
 `input_dir`; it is `None` when the section is absent or `enabled = false`.
 `[slurm]` becomes an `Optional[SlurmSetup]` (keys named as in vasp_pipeline's
 `pipeline.inp`; only `ml_database.submit` reads it, which requires `vasp_module`).
+All values go through `_read`: a wrong type or a bare `%` gives a one-line `ValueError`
+naming `[section] key`. `SlurmSetup` fallbacks are its dataclass defaults, so a new
+field needs a default.
 
 ### Single-point inputs: `file_input_package/` + `single_point_inputs.py`
 
@@ -237,7 +268,9 @@ Writes generator output and DFT results into `ml_training_sets` and
   `migration_runner` checks the `set_name` before writing anything, then
   `register.register_output_dir` writes the set plus one `pending` row per structure in
   one transaction and leaves `<output_dir>/ml_database.json` (db path + set id). The
-  runner always writes the defect-free cell to `<output_dir>/base_structure.vasp`.
+  runner always writes the defect-free cell to `<output_dir>/base_structure.vasp`
+  (`io.BASE_STRUCTURE_FILE`; `register.py` imports it, so `ml_database` depends on the
+  generator's `io` module — keep in mind for the merge).
 - **Submission** (`submit.py`, adapted from vasp_pipeline's
   `single_point/run_single_point.py`; env checks in `precheck.py`, copied from its
   `core/precheck.py`): `python -m vacancy_generator.ml_database.submit <run.inp>` takes
@@ -277,10 +310,25 @@ Writes generator output and DFT results into `ml_training_sets` and
    and hashes it — this is the mechanism for **exact** deduplication ("are
    these two vacancy patterns identical under parent symmetry?"). This is
    distinct from and unrelated to SOAP-based diversity pruning.
+   It also holds `ParentSymmetry` (operations `ops[k]` together with their site
+   maps `maps[k]`, from `build_parent_symmetry`), `combo_stabilizer` (operations
+   that keep a vacancy set), and for the migration symmetry reduction
+   `StructureDuplicateFilter` (structure-level duplicate check: hash shortcut for
+   tolerances >= 0.02 Å, sorted pair distances, then `StructureMatcher`) with
+   `stol_for_tolerance` (Å tolerance -> `stol = tol / (V/N)^(1/3)`).
 3. **`structure_ops.py`** removes sites to build the defect structure,
    classifies vacancy topology (single vs. cluster), rattles atoms near
-   vacancies, and applies a minimum-interatomic-distance sanity filter to
-   reject unphysical rattled structures.
+   vacancies, and applies a minimum-interatomic-distance sanity filter
+   (`structure_passes_min_distance_filter`: pair minimum =
+   max(`distance_floor`, `distance_scale` × (r_A + r_B))). Since 2026-12-24 it
+   checks every structure before it is written, not only rattled copies: unrattled
+   path images (`_MigrationWriter.passes_distance_filter`) and base structures
+   (`_check_base_structure`, all modes) too. A failing unrattled structure prints one
+   warning (`_distance_warning`: atom pair, distance, allowed minimum, "the DFT
+   calculation may crash"), gets no folder (so no DB row), is kept as a
+   `rejected_<type>` record and its rattled copies are skipped; a rejected base also
+   rejects the combination's start images (`rejected_starts`, no repeated warning).
+   Counters in `summary.json`: `README_inputfile.md`, "Distance filter".
 4. **`diversity.py`** optionally down-selects a large candidate set: either
    a random cap, or (if `dscribe`+`ase` are available) defect-local SOAP
    descriptors evaluated at the removed-site positions with farthest-point
@@ -291,10 +339,42 @@ Writes generator output and DFT results into `ml_training_sets` and
    interpolates path images (linear, or curved through a tetrahedral/
    octahedral interstitial pocket) with an optional perpendicular
    saddle-point shift.
+   **`migration_symmetry.py`** (only with `[migration] symmetry_reduction = true`,
+   default false = POSCARs/folders/seeds byte-identical to before, metadata/summary
+   gain new keys; user decisions 2026-12-24) plans before anything is written which
+   paths are written and over which part of the path. `reduce_migration_paths` groups
+   hops into classes under the operations that keep the vacancy set (index orbits)
+   and merges classes when an operation maps one hop's curve reversed onto another
+   (e.g. screw/glide). Equivalent hops' paths are defined as the symmetry image of the
+   representative's (bump and pocket point included, since the per-hop bump heuristic
+   is not symmetric). `max_assignments` applies to the merged classes. Path reduction
+   is a generic check, not a hard-coded half: every operation that maps the hop's
+   (vacancy, source) pairs onto themselves with vacancy and source swapped induces
+   t -> 1 - t, verified on the curve; the verified maps form a group
+   (`close_time_group`), `fundamental_segment` gives the smallest `[0, t_max]`, and
+   the `path_images` points are spread over it. Without enough symmetry t_max = 1.
+   Shifts t -> t + b (multi-hop paths) raise NotImplementedError. A whole path is
+   dropped only if it maps completely onto a kept path. `main._plan_migration_paths`
+   enumerates (uncapped, bound `MAX_ENUMERATED_ASSIGNMENTS` = 10,000 in
+   `migration.py`) and reduces all combinations before the first folder (path
+   numbering for the option on and off: `migration_symmetry.enumerate_paths`);
+   `_write_migration_paths` then only verifies with the structure check
+   (`StructureDuplicateFilter`, `symmetry_tolerance_A`, default 0.1 Å;
+   `_verify_time_group` / `_same_sites` site by site): reduced path maps onto the rest
+   (else full path), start image = base (no own folder, the base gets a `notes`
+   entry; its rattled copies are kept), end image = start (then skipped with its
+   seeds). Nothing is merged image by image. Each path structure gets
+   `symmetry_multiplicity` (hop class size x t-orbit size; record field, `.json`,
+   metadata, DB column; NULL without the option and for bases) and `path_t_max`
+   (metadata/summary only). Decisions: `documentation/database_decisions.md`,
+   "Symmetry reduction"; key reference: `README_inputfile.md`. The interactive
+   migration mode asks for both (prompt "Reduce migration paths by symmetry?",
+   default no).
 6. **`records.py`** + **`io.py`** turn each generated structure into a
    metadata record and write it to disk (see below).
 7. **`reporting.py`** aggregates the written records into `summary.json`
-   and `report.json`, and prints the terminal run summary.
+   and `report.json`, and prints the terminal run summary
+   (`write_run_outputs`, shared by `main.py` and `migration_runner.py`).
 
 `structure_utils.py` holds the shared low-level geometry helpers (fractional
 coordinate wrapping, minimum-image distances, supercell-size proposals) used
@@ -319,7 +399,7 @@ new record type:
     constant across every record built for one vacancy combination in a
     single loop iteration (`class_label`, `combo`, `canonical_combo`,
     `combo_hash`, `removed_species`, `removed_frac_coords`,
-    `vacancy_topology`, `scaling`). Its `common_fields()` method returns the
+    `vacancy_topology`, `scaling`, `sampling_seed`). Its `common_fields()` method returns the
     shared metadata dict every builder needs, avoiding re-deriving/re-passing
     the same values at each of the ~6 builder call sites per loop iteration.
 - **`io.py`** holds the four builder functions (`build_base_record`,
@@ -338,7 +418,11 @@ new record type:
 
 `main.py`'s two orchestration loops (`_write_structures`,
 `_write_migration_paths`) build one `ComboContext` per vacancy combination
-and pass it into every builder call for that iteration.
+(`_make_combo_context`) and pass it into every builder call for that iteration.
+Writing a structure plus its record goes through `_write_record` /
+`_write_base_structure`. The writer code still lives in `main.py`
+(`migration_runner` imports `main._write_migration_paths`); moving it out is an open
+cleanup in `todo/numerical_core.md`.
 
 Open work is tracked in `todo/`: `MVP.md` (current scope: the standalone module must
 work for the example input; later it becomes a module of vasp_pipeline, so design for
@@ -346,7 +430,8 @@ that; check it before starting new work), `TODO.txt` (scope and status), `numeri
 (structure-generation bugs by priority, deferred cleanups), `database.md` (ML tables,
 writing results). Check `numerical_core.md` before a broader refactor pass in this
 area, since it may already list the issue. Database decisions and their reasons are in
-`documentation/database_decisions.md`.
+`documentation/database_decisions.md`; the 2026-12-24 simplification review
+(what was left and why) in `documentation/code_simplification_2026-12-24.md`.
 `README.md` is the user-facing overview (install, workflow, layout); the guide to
 the old v3 script is kept in `documentation/legacy_v3_script_guide.md`.
 

@@ -9,6 +9,7 @@ vasp_pipeline does.
 
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import json
 import logging
@@ -23,7 +24,16 @@ import textwrap
 from pathlib import Path
 
 import pytest
-from pymatgen.core import Lattice, Structure
+from helpers import (
+    OUTCAR_EXAMPLE,
+    POSCAR_PATH,
+    REPO,
+    execute,
+    nise_structure,
+    query,
+    write_inp,
+    write_inputs,
+)
 
 from vacancy_generator.config import MigrationRunConfig, SlurmSetup, load_inp_file
 from vacancy_generator.migration_runner import run_migration_from_config
@@ -31,6 +41,7 @@ from vacancy_generator.ml_database import slurm as slurm_module
 from vacancy_generator.ml_database import submit as submit_module
 from vacancy_generator.ml_database.arrays import structure_to_hdf5_bytes
 from vacancy_generator.ml_database.db_interface import (
+    _CONFIGURATION_RESULT_COLUMNS,
     SCHEMA_DIR,
     ConfigurationSpec,
     MLConfiguration,
@@ -63,12 +74,6 @@ from vacancy_generator.ml_database.submit import (
 )
 from vacancy_generator.structure_hash import structure_hash
 
-REPO = Path(__file__).resolve().parent.parent
-POSCAR_PATH = REPO / "vacancy_generator" / "POSCAR"
-OUTCAR_EXAMPLE = REPO / "example_files" / "OUTCAR_example"
-FAKE_POTCAR = "".join(
-    f"  PAW_PBE {el} 01Jan2000\n   VRHFIN ={el}: s p\n   TITEL  = PAW_PBE {el} 01Jan2000\n"
-    for el in ("Mg_pv", "Sc_sv", "Se"))
 SET_NAME = "submit_set"
 EMPTY_QUEUE = Queue([])
 
@@ -172,7 +177,9 @@ def fake_slurm(tmp_path: Path, monkeypatch) -> Path:
     bin_dir.mkdir()
     for tool in ("sbatch", "squeue", "sacct", "scontrol", "scancel"):
         exe = bin_dir / tool
-        exe.write_text(f"#!{sys.executable}\n{_FAKE_SLURM}")
+        # -I -S: no site-packages, user site or PYTHON* variables (the script needs
+        # only the standard library): each fake tool starts about twice as fast
+        exe.write_text(f"#!{sys.executable} -IS\n{_FAKE_SLURM}")
         exe.chmod(0o755)
     state = tmp_path / "slurm_state.json"
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
@@ -197,47 +204,34 @@ def _set_job_state(state: Path, job_id: int, code: str) -> None:
 # A generated, registered tree (one generator run per module, a copy per test)
 # ---------------------------------------------------------------------------
 
-def _slurm_section(venv: Path | str, **overrides: str | None) -> str:
-    values = {"vasp_module": "vasp/6", "venv_path": str(venv), "slurm_ntasks": "4",
-              "slurm_time_single_point": "00:30:00", "email": "", **overrides}
-    return "[slurm]\n" + "".join(f"{k} = {v}\n" for k, v in values.items() if v is not None)
+def _slurm_section(venv: Path | str, **overrides: str | None) -> dict:
+    """[slurm] keys; an override None leaves the key out."""
+    return {"vasp_module": "vasp/6", "venv_path": str(venv), "slurm_ntasks": "4",
+            "slurm_time_single_point": "00:30:00", "email": "", **overrides}
 
 
 def _write_inp(path: Path, output_dir: Path, db_path: Path, inputs: Path,
-               slurm: str | None, set_name: str = SET_NAME) -> Path:
-    text = textwrap.dedent(f"""\
-        [structure]
-        poscar_file = {POSCAR_PATH}
-        [defect]
-        recipe = Mg:1
-        [migration]
-        target_family = direct
-        max_assignments = 1
-        path_images = 3
-        seeds_per_image = 1
-        sampling_seed = 7
-        [output]
-        output_dir = {output_dir}
-        [dft_setup]
-        input_dir = {inputs}
-        [database]
-        enabled = true
-        db_path = {db_path}
-        set_name = {set_name}
-        author = tester
-        """)
-    path.write_text(text + (slurm or ""), encoding="utf-8")
-    return path
+               slurm: dict | None, set_name: str = SET_NAME) -> Path:
+    sections = {
+        "structure": {"poscar_file": POSCAR_PATH},
+        "defect": {"recipe": "Mg:1"},
+        "migration": {"target_family": "direct", "max_assignments": 1, "path_images": 3,
+                      "seeds_per_image": 1, "sampling_seed": 7},
+        "output": {"output_dir": output_dir},
+        "dft_setup": {"input_dir": inputs},
+        "database": {"enabled": "true", "db_path": db_path, "set_name": set_name,
+                     "author": "tester"},
+    }
+    if slurm is not None:
+        sections["slurm"] = slurm          # last: tests append [slurm] lines
+    return write_inp(path, sections)
 
 
 @pytest.fixture(scope="module")
 def generated(tmp_path_factory) -> dict:
     base = tmp_path_factory.mktemp("submit_gen")
-    inputs = base / "inputs"
-    inputs.mkdir()
-    (inputs / "INCAR").write_text("ENCUT = 520\nISMEAR = 0\n")
-    (inputs / "POTCAR").write_text(FAKE_POTCAR)
-    (inputs / "KPOINTS").write_text("mesh\n")
+    inputs = write_inputs(base / "inputs", INCAR="ENCUT = 520\nISMEAR = 0\n",
+                          KPOINTS="mesh\n")
     inp = _write_inp(base / "run.inp", base / "out", base / "ml.db", inputs, None)
     run_migration_from_config(str(inp))
     return {"base": base, "out": base / "out", "inputs": inputs}
@@ -262,22 +256,23 @@ def tree(generated, tmp_path: Path) -> dict:
 
 
 def _rows(db: Path) -> list[sqlite3.Row]:
-    conn = sqlite3.connect(db)
-    conn.row_factory = sqlite3.Row
-    try:
-        return conn.execute(
-            "SELECT * FROM ml_training_configuration ORDER BY config_index").fetchall()
-    finally:
-        conn.close()
+    return query(db, "SELECT * FROM ml_training_configuration ORDER BY config_index")
 
 
-def _sql(db: Path, sql: str, params: tuple = ()) -> None:
-    conn = sqlite3.connect(db)
-    try:
-        conn.execute(sql, params)
-        conn.commit()
-    finally:
-        conn.close()
+def _job_ids(db: Path) -> list[int | None]:
+    """slurm_job_id of every row, in config_index order."""
+    return [r["slurm_job_id"] for r in _rows(db)]
+
+
+def _set_row(db: Path, *, cid: int | None = None, job_id: int | None = None,
+             **columns) -> None:
+    """UPDATE the row with MLTrainingConfigurationId ``cid`` or slurm_job_id ``job_id``."""
+    assert (cid is None) != (job_id is None)
+    where, key = (("MLTrainingConfigurationId", cid) if cid is not None
+                  else ("slurm_job_id", job_id))
+    assignments = ", ".join(f"{col} = ?" for col in columns)
+    execute(db, f"UPDATE ml_training_configuration SET {assignments} WHERE {where} = ?",
+            (*columns.values(), key))
 
 
 def _configs(db: Path, set_name: str = SET_NAME) -> list[MLConfiguration]:
@@ -288,32 +283,24 @@ def _submit(tree: dict, *args: str, runner: FakeRunner | None = None) -> int:
     return run([str(tree["inp"]), *args], runner=runner or FakeRunner())
 
 
+def _orphan_job(tree: dict) -> int:
+    """sbatch --hold the first row's job script without recording it (as an earlier
+    call that died after sbatch); returns the job id."""
+    config = _configs(tree["db"])[0]
+    script = Path(config.calculation_dir) / JOB_SCRIPT
+    script.write_text(render_job_script(SlurmSetup(vasp_module="vasp/6"), config=config,
+                                        db_path=tree["db"].resolve()))
+    return _submit_held(script)
+
+
 # ---------------------------------------------------------------------------
 # A hand-made 20-atom row matching example_files/OUTCAR_example (Ni12Se8)
 # ---------------------------------------------------------------------------
 
-_NISE_LATTICE = [[5.945795683, 0.0, 0.0],
-                 [-8.918693524, 3.014597281, 0.0],
-                 [0.0, 0.0, 29.631476309]]
-_NISE_CART = [
-    [-0.87189, 1.02547, 6.87386], [1.42782, 0.25099, 10.05841],
-    [-2.30226, 1.02547, 9.00990], [-0.78790, 1.02547, 11.10693],
-    [1.51180, 0.25099, 14.29148], [-2.21828, 1.02547, 13.24296],
-    [-0.70392, 1.02547, 15.34000], [1.59579, 0.25099, 18.52455],
-    [-2.13429, 1.02547, 17.47603], [-0.61993, 1.02547, 19.57306],
-    [1.67977, 0.25099, 22.75762], [-2.05031, 1.02547, 21.70910],
-    [-3.14489, 1.77217, 6.91999], [-0.02925, 1.77217, 8.96377],
-    [-3.06091, 1.77217, 11.15306], [0.05473, 1.77217, 13.19684],
-    [-2.97692, 1.77217, 15.38612], [0.13871, 1.77217, 17.42990],
-    [-2.89294, 1.77217, 19.61919], [0.22270, 1.77217, 21.66297],
-]
-
-
 @pytest.fixture
 def nise(tmp_path: Path) -> dict:
     """One registered 20-atom row (set 'nise') with staged inputs, + a submit .inp."""
-    structure = Structure(Lattice(_NISE_LATTICE), ["Ni"] * 12 + ["Se"] * 8, _NISE_CART,
-                          coords_are_cartesian=True)
+    structure = nise_structure()
     out = tmp_path / "out"
     calc = out / "calc"
     calc.mkdir(parents=True)
@@ -332,10 +319,10 @@ def nise(tmp_path: Path) -> dict:
         [ConfigurationSpec(structure_hdf5=structure_to_hdf5_bytes(structure),
                            structure_hash=structure_hash(structure),
                            calculation_dir=str(calc))])
-    inp = tmp_path / "nise.inp"
-    inp.write_text("[defect]\nrecipe = Ni:1\n[database]\nenabled = true\n"
-                   f"db_path = {db}\nset_name = nise\nauthor = t\n"
-                   + _slurm_section("", venv_path=""))
+    inp = write_inp(tmp_path / "nise.inp", {
+        "defect": {"recipe": "Ni:1"}, "migration": {"sampling_seed": 42},
+        "database": {"enabled": "true", "db_path": db, "set_name": "nise", "author": "t"},
+        "slurm": _slurm_section("", venv_path="")})
     return {"calc": calc, "db": db, "inp": inp, "structure": structure}
 
 
@@ -350,15 +337,7 @@ def _slurm_cfg(tmp_path: Path, body: str) -> SlurmSetup | None:
 
 
 class TestSlurmConfig:
-    def test_absent(self, tmp_path: Path):
-        assert _slurm_cfg(tmp_path, "[defect]\nrecipe = Mg:1\n") is None
-
-    def test_defaults(self, tmp_path: Path):
-        cfg = _slurm_cfg(tmp_path, "[slurm]\n")
-        assert cfg == SlurmSetup()
-        assert (cfg.slurm_nodes, cfg.slurm_ntasks, cfg.slurm_time_single_point,
-                cfg.slurm_mem_per_cpu_mb, cfg.email, cfg.vasp_module, cfg.vasp_command,
-                cfg.venv_path) == (1, 48, "02:00:00", 2000, "", "", "vasp", "")
+    """Defaults and an absent section: test_config.py::TestSlurmSetupDefaults."""
 
     def test_values_and_tilde(self, tmp_path: Path):
         cfg = _slurm_cfg(tmp_path, textwrap.dedent("""\
@@ -399,12 +378,12 @@ class TestSlurmConfig:
 
     def test_part_of_run_config(self, tmp_path: Path):
         path = tmp_path / "r.inp"
-        path.write_text("[defect]\nrecipe = Mg:1\n[slurm]\nvasp_module = v\n")
+        path.write_text("[defect]\nrecipe = Mg:1\n[migration]\nsampling_seed = 42\n[slurm]\nvasp_module = v\n")
         assert MigrationRunConfig.from_inp_file(str(path)).slurm.vasp_module == "v"
 
     def test_generator_does_not_need_it(self, tmp_path: Path):
         path = tmp_path / "r.inp"
-        path.write_text("[defect]\nrecipe = Mg:1\n")
+        path.write_text("[defect]\nrecipe = Mg:1\n[migration]\nsampling_seed = 42\n")
         assert MigrationRunConfig.from_inp_file(str(path)).slurm is None
 
 
@@ -696,8 +675,7 @@ class TestAction:
         return tree["db"], _configs(tree["db"])[0].configuration_id
 
     def _set(self, db: Path, cid: int, status: str, job_id: int | None = None) -> None:
-        _sql(db, "UPDATE ml_training_configuration SET status = ?, slurm_job_id = ? "
-                 "WHERE MLTrainingConfigurationId = ?", (status, job_id, cid))
+        _set_row(db, cid=cid, status=status, slurm_job_id=job_id)
 
     def _decide(self, db: Path, cid: int, monkeypatch, slurm_state: str | None = None,
                 rerun_failed: bool = False) -> Decision:
@@ -788,9 +766,8 @@ class TestSubmissionColumns:
     def test_record_with_reset(self, tree):
         db = tree["db"]
         cid = _configs(db)[0].configuration_id
-        _sql(db, "UPDATE ml_training_configuration SET free_energy_eV = 1.5, "
-                 "converged = 1, cores = 4, calculated_at = 'x', status = 'failed', "
-                 "slurm_job_id = 3 WHERE MLTrainingConfigurationId = ?", (cid,))
+        _set_row(db, cid=cid, free_energy_eV=1.5, converged=1, cores=4, calculated_at="x",
+                 status="failed", slurm_job_id=3)
         record_submission(db, cid, 4242, "2026-12-22T10:00:00+00:00", reset=True)
         row = _rows(db)[0]
         assert (row["status"], row["slurm_job_id"], row["submitted_at"]) == (
@@ -798,11 +775,23 @@ class TestSubmissionColumns:
         assert row["free_energy_eV"] is None and row["converged"] is None
         assert row["cores"] is None and row["calculated_at"] is None
 
+    def test_reset_row_equals_plain_sql_reset(self, nise, tmp_path: Path):
+        """reset=True leaves exactly the row of the earlier hand-written reset SQL."""
+        db = nise["db"]
+        cid = _configs(db, "nise")[0].configuration_id
+        _set_row(db, cid=cid, **dict.fromkeys(_CONFIGURATION_RESULT_COLUMNS, 1),
+                 calculated_at="x", status="failed", slurm_job_id=3)
+        reference = tmp_path / "reference.db"
+        shutil.copy(db, reference)
+        _set_row(reference, cid=cid, **dict.fromkeys(_CONFIGURATION_RESULT_COLUMNS),
+                 status="pending", calculated_at=None, slurm_job_id=9, submitted_at="t")
+        record_submission(db, cid, 9, "t", reset=True)
+        assert dict(_rows(db)[0]) == dict(_rows(reference)[0])
+
     def test_record_without_reset_keeps_terminal_status(self, tree):
         db = tree["db"]
         cid = _configs(db)[0].configuration_id
-        _sql(db, "UPDATE ml_training_configuration SET status = 'completed', "
-                 "free_energy_eV = 2.0 WHERE MLTrainingConfigurationId = ?", (cid,))
+        _set_row(db, cid=cid, status="completed", free_energy_eV=2.0)
         record_submission(db, cid, 7, "t")
         row = _rows(db)[0]
         assert (row["status"], row["slurm_job_id"], row["free_energy_eV"]) == (
@@ -842,7 +831,7 @@ class TestFolderProblems:
         assert _jobs(fake_slurm) == {}
 
     def test_space_in_calc_dir(self, tree):
-        configs = [dataclass_replace(c, calculation_dir=c.calculation_dir + " x")
+        configs = [dataclasses.replace(c, calculation_dir=c.calculation_dir + " x")
                    for c in _configs(tree["db"])[:1]]
         assert "whitespace" in folder_problems(configs, False)[0]
 
@@ -857,11 +846,6 @@ class TestFolderProblems:
         assert _submit(tree) == 1
         assert "missing INCAR" in caplog.text
         assert _jobs(fake_slurm) == {}
-
-
-def dataclass_replace(obj, **kw):
-    import dataclasses
-    return dataclasses.replace(obj, **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -913,7 +897,7 @@ class TestSubmit:
         n = len(tree["dirs"])
         assert n >= 6
         assert _submit(tree, "--max-jobs", "2") == 0
-        ids = [r["slurm_job_id"] for r in _rows(tree["db"])]
+        ids = _job_ids(tree["db"])
         assert ids[:2] == [1001, 1002] and ids[2:] == [None] * (n - 2)
         out = capsys.readouterr().out
         assert re.search(rf"left to submit\s+{n - 2}\s+\(.*top the queue up to 2\)", out)
@@ -923,19 +907,18 @@ class TestSubmit:
         n = len(tree["dirs"])
         assert _submit(tree, "--max-jobs", "2") == 0
         # 1001 finished and was collected by its job: one slot is free again
-        _sql(tree["db"], "UPDATE ml_training_configuration SET status = 'completed' "
-                         "WHERE slurm_job_id = 1001")
+        _set_row(tree["db"], job_id=1001, status="completed")
         _set_job_state(fake_slurm, 1001, "CD")
         capsys.readouterr()
         assert _submit(tree, "--max-jobs", "2") == 0
-        ids = [r["slurm_job_id"] for r in _rows(tree["db"])]
+        ids = _job_ids(tree["db"])
         assert ids[:3] == [1001, 1002, 1003] and ids[3:] == [None] * (n - 3)
         out = capsys.readouterr().out
         assert "queue cap (--max-jobs) 2: 1 active, 1 free, 1 submitted now" in out
         assert re.search(rf"left to submit\s+{n - 3}\b", out)
         # A larger cap tops the queue up to it
         assert _submit(tree, "--max-jobs", "4") == 0
-        ids = [r["slurm_job_id"] for r in _rows(tree["db"])]
+        ids = _job_ids(tree["db"])
         assert ids[:5] == [1001, 1002, 1003, 1004, 1005]
         assert ids[5:] == [None] * (n - 5)
         assert "4: 2 active, 2 free, 2 submitted now" in capsys.readouterr().out
@@ -954,13 +937,9 @@ class TestSubmit:
 
     def test_max_jobs_counts_queued_unrecorded_job(self, tree, fake_slurm, capsys):
         """A held job of an interrupted call, recorded now from the queue, takes a slot."""
-        config = _configs(tree["db"])[0]
-        script = Path(config.calculation_dir) / JOB_SCRIPT
-        script.write_text(render_job_script(SlurmSetup(vasp_module="vasp/6"),
-                                            config=config, db_path=tree["db"].resolve()))
-        orphan = _submit_held(script)                    # 1001, never recorded
+        orphan = _orphan_job(tree)                       # 1001, never recorded
         assert _submit(tree, "--max-jobs", "2") == 0
-        ids = [r["slurm_job_id"] for r in _rows(tree["db"])]
+        ids = _job_ids(tree["db"])
         assert ids[:2] == [orphan, 1002] and set(ids[2:]) == {None}
         assert _jobs(fake_slurm)[str(orphan)]["released"]
         out = capsys.readouterr().out
@@ -974,7 +953,7 @@ class TestSubmit:
         monkeypatch.delenv("FAKE_SCONTROL_FAIL")
         capsys.readouterr()
         assert _submit(tree, "--max-jobs", "2") == 0
-        ids = [r["slurm_job_id"] for r in _rows(tree["db"])]
+        ids = _job_ids(tree["db"])
         assert ids[:2] == [1001, 1002] and set(ids[2:]) == {None}
         assert _jobs(fake_slurm)["1001"]["released"]
         out = capsys.readouterr().out
@@ -986,7 +965,7 @@ class TestSubmit:
         _set_job_state(fake_slurm, 1001, "TO")           # ended without result: rerun
         capsys.readouterr()
         assert _submit(tree, "--max-jobs", "2") == 0
-        ids = [r["slurm_job_id"] for r in _rows(tree["db"])]
+        ids = _job_ids(tree["db"])
         assert ids[:2] == [1003, 1002] and set(ids[2:]) == {None}
         out = capsys.readouterr().out
         assert re.search(r"submitted now\s+1\s+\(1 of them reruns\)", out)
@@ -994,18 +973,17 @@ class TestSubmit:
 
     def test_max_jobs_counts_failed_reruns(self, tree, fake_slurm, capsys):
         assert _submit(tree, "--max-jobs", "1") == 0
-        _sql(tree["db"], "UPDATE ml_training_configuration SET status = 'failed' "
-                         "WHERE slurm_job_id = 1001")
+        _set_row(tree["db"], job_id=1001, status="failed")
         _set_job_state(fake_slurm, 1001, "F")
         assert _submit(tree, "--rerun-failed", "--max-jobs", "1") == 0
-        ids = [r["slurm_job_id"] for r in _rows(tree["db"])]
+        ids = _job_ids(tree["db"])
         assert ids[0] == 1002 and set(ids[1:]) == {None}
 
     def test_no_cap_without_max_jobs(self, tree, fake_slurm, capsys):
         assert _submit(tree, "--max-jobs", "2") == 0
         capsys.readouterr()
         assert _submit(tree) == 0
-        assert None not in [r["slurm_job_id"] for r in _rows(tree["db"])]
+        assert None not in _job_ids(tree["db"])
         out = capsys.readouterr().out
         assert "queue cap" not in out
         assert re.search(r"left to submit\s+0\b", out)
@@ -1061,7 +1039,7 @@ class TestSubmit:
         failing = Path(rows[2]["calculation_dir"]).name
         monkeypatch.setenv("FAKE_SBATCH_FAIL", re.escape(failing) + "/")
         assert _submit(tree) == 1
-        ids = [r["slurm_job_id"] for r in _rows(tree["db"])]
+        ids = _job_ids(tree["db"])
         assert ids[:2] == [1001, 1002]
         assert ids[2:] == [None] * (len(ids) - 2)
         out = capsys.readouterr().out
@@ -1069,17 +1047,15 @@ class TestSubmit:
         assert "QOSMaxSubmitJobPerUserLimit" in out
         monkeypatch.delenv("FAKE_SBATCH_FAIL")
         assert _submit(tree) == 0
-        assert None not in [r["slurm_job_id"] for r in _rows(tree["db"])]
+        assert None not in _job_ids(tree["db"])
         assert len(_jobs(fake_slurm)) == len(ids)
 
     def test_sbatch_failure_on_rerun_keeps_old_result(self, tree, fake_slurm,
                                                       monkeypatch):
         assert _submit(tree, "--max-jobs", "1") == 0
         first = _rows(tree["db"])[0]
-        _sql(tree["db"], "UPDATE ml_training_configuration SET status = 'failed', "
-                         "free_energy_eV = -1.0, calculated_at = 't' "
-                         "WHERE MLTrainingConfigurationId = ?",
-             (first["MLTrainingConfigurationId"],))
+        _set_row(tree["db"], cid=first["MLTrainingConfigurationId"], status="failed",
+                 free_energy_eV=-1.0, calculated_at="t")
         _set_job_state(fake_slurm, 1001, "F")
         monkeypatch.setenv("FAKE_SBATCH_FAIL", ".")              # e.g. job limit
         assert _submit(tree, "--rerun-failed") == 1
@@ -1102,12 +1078,7 @@ class TestSubmit:
     def test_crash_after_sbatch_is_recorded_next_call(self, tree, fake_slurm, capsys):
         """An earlier call got as far as sbatch --hold, then died: the next call
         records the queued job by its name and releases it, no second submission."""
-        config = _configs(tree["db"])[0]
-        slurm = SlurmSetup(vasp_module="vasp/6")
-        script = Path(config.calculation_dir) / JOB_SCRIPT
-        script.write_text(render_job_script(slurm, config=config,
-                                            db_path=tree["db"].resolve()))
-        orphan = _submit_held(script)                    # never recorded
+        orphan = _orphan_job(tree)                       # never recorded
         assert _rows(tree["db"])[0]["slurm_job_id"] is None
         assert _submit(tree) == 0
         rows = _rows(tree["db"])
@@ -1170,9 +1141,8 @@ class TestSubmit:
         assert _submit(tree) == 0
         n = len(tree["dirs"])
         first = _rows(tree["db"])[0]
-        _sql(tree["db"], "UPDATE ml_training_configuration SET status = 'failed', "
-                         "free_energy_eV = -1.0 WHERE MLTrainingConfigurationId = ?",
-             (first["MLTrainingConfigurationId"],))
+        _set_row(tree["db"], cid=first["MLTrainingConfigurationId"], status="failed",
+                 free_energy_eV=-1.0)
         _set_job_state(fake_slurm, first["slurm_job_id"], "F")
         capsys.readouterr()
         assert _submit(tree) == 0
@@ -1185,8 +1155,7 @@ class TestSubmit:
 
     def test_failed_with_queued_job_waits(self, tree, fake_slurm):
         assert _submit(tree, "--max-jobs", "1") == 0
-        _sql(tree["db"], "UPDATE ml_training_configuration SET status = 'failed' "
-                         "WHERE slurm_job_id = 1001")
+        _set_row(tree["db"], job_id=1001, status="failed")
         _set_job_state(fake_slurm, 1001, "R")            # still completing
         assert _submit(tree, "--rerun-failed", "--max-jobs", "2") == 0
         assert _rows(tree["db"])[0]["slurm_job_id"] == 1001
@@ -1194,8 +1163,7 @@ class TestSubmit:
 
     def test_completed_skipped(self, tree, fake_slurm):
         cid = _configs(tree["db"])[0].configuration_id
-        _sql(tree["db"], "UPDATE ml_training_configuration SET status = 'completed' "
-                         "WHERE MLTrainingConfigurationId = ?", (cid,))
+        _set_row(tree["db"], cid=cid, status="completed")
         assert _submit(tree) == 0
         rows = _rows(tree["db"])
         assert rows[0]["slurm_job_id"] is None and rows[0]["status"] == "completed"
@@ -1203,8 +1171,7 @@ class TestSubmit:
 
     def test_unknown_job_state_stops(self, tree, fake_slurm, caplog, capsys):
         cid = _configs(tree["db"])[0].configuration_id
-        _sql(tree["db"], "UPDATE ml_training_configuration SET slurm_job_id = 999 "
-                         "WHERE MLTrainingConfigurationId = ?", (cid,))
+        _set_row(tree["db"], cid=cid, slurm_job_id=999)
         assert _submit(tree) == 1
         assert _jobs(fake_slurm) == {}
         assert "UPDATE ml_training_configuration SET status = 'cancelled'" in caplog.text

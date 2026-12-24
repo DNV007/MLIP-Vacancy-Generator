@@ -14,6 +14,16 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from helpers import (
+    INPUT_DIR,
+    OUTCAR_EXAMPLE,
+    POSCAR_PATH,
+    fake_potcar,
+    nise_structure,
+    query,
+    write_inp,
+)
+from numpy.random import SeedSequence
 from pymatgen.core import Lattice, Structure
 
 from vacancy_generator.config import DatabaseSetup, MigrationRunConfig, load_inp_file
@@ -49,32 +59,18 @@ from vacancy_generator.ml_database.register import (
     register_output_dir,
 )
 from vacancy_generator.structure_hash import structure_hash
-
-REPO = Path(__file__).resolve().parent.parent
-POSCAR_PATH = REPO / "vacancy_generator" / "POSCAR"
-INPUT_DIR = REPO / "input_files"
-# input_files/POTCAR is a dummy without headers, which the DFT input check rejects:
-# the runner tests use a copy of input_files/ with this POTCAR (Mg Sc Se, as POSCAR).
-FAKE_POTCAR = "".join(
-    f"  PAW_PBE {el} 01Jan2000\n   VRHFIN ={el}: s p\n   TITEL  = PAW_PBE {el} 01Jan2000\n"
-    for el in ("Mg_pv", "Sc_sv", "Se"))
-OUTCAR_EXAMPLE = REPO / "example_files" / "OUTCAR_example"
-
+from vacancy_generator.structure_ops import make_rattled_copy_near_vacancies
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Helpers (SQL reads: helpers.query)
 # ---------------------------------------------------------------------------
-
-def _rows(db: Path, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
-    conn = _connect(db)
-    try:
-        return conn.execute(sql, params).fetchall()
-    finally:
-        conn.close()
-
 
 def _count(db: Path, table: str) -> int:
-    return _rows(db, f"SELECT COUNT(*) AS n FROM {table}")[0]["n"]
+    return query(db, f"SELECT COUNT(*) AS n FROM {table}")[0]["n"]
+
+
+def _config_rows(db: Path) -> list[sqlite3.Row]:
+    return query(db, "SELECT * FROM ml_training_configuration ORDER BY config_index")
 
 
 def _small_structure() -> Structure:
@@ -117,7 +113,7 @@ def db(tmp_path: Path) -> Path:
 class TestCreateAndCheck:
     def test_create_builds_both_tables(self, db: Path):
         check_database(db)
-        tables = {r["name"] for r in _rows(db, "SELECT name FROM sqlite_master "
+        tables = {r["name"] for r in query(db, "SELECT name FROM sqlite_master "
                                                "WHERE type = 'table'")}
         assert {"ml_training_sets", "ml_training_configuration"} <= tables
 
@@ -170,6 +166,28 @@ class TestCreateAndCheck:
             create_database(path, schema_dir=schema)
         assert not path.exists()
 
+    @pytest.mark.parametrize("column", ["sampling_seed", "symmetry_multiplicity"])
+    def test_check_db_without_later_column_is_outdated(self, tmp_path: Path, column: str):
+        schema = tmp_path / "schema"
+        schema.mkdir()
+        for f in sorted(SCHEMA_DIR.glob("*_standalone.sqlite")):
+            text = "".join(line for line in f.read_text(encoding="utf-8")
+                           .splitlines(keepends=True)
+                           if not line.lstrip().startswith(f"{column} "))
+            (schema / f.name).write_text(text, encoding="utf-8")
+        path = tmp_path / "old.db"
+        create_database(path, schema_dir=schema)
+        with pytest.raises(VASPDBError, match=f"outdated.*missing columns: {column} "
+                                              rf"\(.*before the {column} column was"):
+            check_database(path)
+
+    def test_invalid_symmetry_multiplicity_rejected(self, tmp_path: Path):
+        from vacancy_generator.ml_database.db_interface import _validate_configuration
+        spec = ConfigurationSpec(structure_hdf5=b"", structure_hash="h",
+                                 calculation_dir=str(tmp_path), symmetry_multiplicity=0)
+        with pytest.raises(ValueError, match="symmetry_multiplicity"):
+            _validate_configuration(spec)
+
     def test_check_missing_column(self, tmp_path: Path):
         path = tmp_path / "partial.db"
         conn = sqlite3.connect(path)
@@ -199,7 +217,7 @@ class TestWrite:
         configs = get_configurations(db, set_id)
         assert [c.config_index for c in configs] == [1, 2]
         assert all(c.status == "pending" for c in configs)
-        row = _rows(db, "SELECT * FROM ml_training_configuration WHERE config_index = 1")[0]
+        row = query(db, "SELECT * FROM ml_training_configuration WHERE config_index = 1")[0]
         assert json.loads(row["actual_defect_sites"]) == [3, 7]
         assert json.loads(row["moving_atoms"]) == [5]
         assert json.loads(row["rattling_seed"]) == [42, 1, 2, 3, 4]
@@ -287,11 +305,11 @@ class TestWrite:
         record_configuration_result(db, cid, status="completed", calculated_at="t",
                                     result=ConfigurationResult(free_energy_eV=-1.0,
                                                                converged=True))
-        row = _rows(db, "SELECT * FROM ml_training_configuration")[0]
+        row = query(db, "SELECT * FROM ml_training_configuration")[0]
         assert (row["status"], row["free_energy_eV"], row["converged"]) == ("completed", -1.0, 1)
         # result None leaves the result columns as they are
         record_configuration_result(db, cid, status="failed", calculated_at="t2")
-        row = _rows(db, "SELECT * FROM ml_training_configuration")[0]
+        row = query(db, "SELECT * FROM ml_training_configuration")[0]
         assert (row["status"], row["free_energy_eV"], row["calculated_at"]) == ("failed", -1.0, "t2")
 
     def test_record_result_unknown_id(self, db: Path):
@@ -311,7 +329,7 @@ class TestWrite:
 # ---------------------------------------------------------------------------
 
 def _write_inp(path: Path, extra: str = "") -> Path:
-    path.write_text("[defect]\nrecipe = Mg:1\n" + textwrap.dedent(extra), encoding="utf-8")
+    path.write_text("[defect]\nrecipe = Mg:1\n[migration]\nsampling_seed = 42\n" + textwrap.dedent(extra), encoding="utf-8")
     return path
 
 
@@ -342,38 +360,37 @@ class TestConfig:
 # ---------------------------------------------------------------------------
 
 def _input_copy(dest: Path) -> Path:
-    """input_files/ copied to dest, with a POTCAR that passes the DFT input check."""
+    """input_files/ copied to dest, with a POTCAR that passes the DFT input check
+    (input_files/POTCAR is a dummy without headers; this one is Mg Sc Se, as POSCAR)."""
     shutil.copytree(INPUT_DIR, dest)
-    (dest / "POTCAR").write_text(FAKE_POTCAR, encoding="utf-8")
+    (dest / "POTCAR").write_text(fake_potcar(), encoding="utf-8")
     return dest
 
 
 def _runner_inp(path: Path, output_dir: Path, db_path: Path, set_name: str,
-                input_dir: Path) -> Path:
-    path.write_text(textwrap.dedent(f"""\
-        [structure]
-        poscar_file = {POSCAR_PATH}
-        [defect]
-        recipe = Mg:1
-        [migration]
-        target_family = direct
-        max_assignments = 1
-        path_images = 3
-        seeds_per_image = 1
-        sampling_seed = 7
-        [output]
-        output_dir = {output_dir}
-        [dft_setup]
-        enabled = true
-        input_dir = {input_dir}
-        [database]
-        enabled = true
-        db_path = {db_path}
-        set_name = {set_name}
-        author = tester
-        description = test run
-        """), encoding="utf-8")
-    return path
+                input_dir: Path, **migration) -> Path:
+    """The .inp of a small runner run with [dft_setup] and [database]; ``migration``
+    replaces or adds [migration] keys."""
+    return write_inp(path, {
+        "structure": {"poscar_file": POSCAR_PATH},
+        "defect": {"recipe": "Mg:1"},
+        "migration": {"target_family": "direct", "max_assignments": 1, "path_images": 3,
+                      "seeds_per_image": 1, "sampling_seed": 7, **migration},
+        "output": {"output_dir": output_dir},
+        "dft_setup": {"enabled": "true", "input_dir": input_dir},
+        "database": {"enabled": "true", "db_path": db_path, "set_name": set_name,
+                     "author": "tester", "description": "test run"},
+    })
+
+
+def _run_registered(tmp_path: Path, set_name: str, **migration) -> tuple[Path, Path]:
+    """Run the runner with [database] into tmp_path/out; returns (out, db_path)."""
+    out, db_path = tmp_path / "out", tmp_path / "ml.db"
+    inp = _runner_inp(tmp_path / "run.inp", out, db_path, set_name,
+                      _input_copy(tmp_path / "inputs"), **migration)
+    with contextlib.redirect_stdout(io.StringIO()):
+        run_migration_from_config(str(inp))
+    return out, db_path
 
 
 @pytest.fixture(scope="module")
@@ -411,7 +428,7 @@ class TestRegister:
         assert ts.base_structure_source == str(POSCAR_PATH)
         base = Structure.from_file(str(out / "base_structure.vasp"))
         assert hdf5_bytes_to_structure(ts.base_structure_hdf5) == base
-        row = _rows(db_path, "SELECT * FROM ml_training_sets")[0]
+        row = query(db_path, "SELECT * FROM ml_training_sets")[0]
         assert (row["defect_study"], row["defect_type"], row["defect_species"],
                 row["generation_method"], row["description"]) == (
                     1, "vacancy", "Mg", "migration", "test run")
@@ -421,7 +438,7 @@ class TestRegister:
 
     def test_configuration_rows(self, generated):
         out, db_path = generated["out"], generated["db"]
-        rows = _rows(db_path, "SELECT * FROM ml_training_configuration ORDER BY config_index")
+        rows = _config_rows(db_path)
         dirs = [str(d.resolve()) for d, _ in find_structure_dirs(out)]
         assert [r["calculation_dir"] for r in rows] == dirs
         for row in rows:
@@ -439,7 +456,13 @@ class TestRegister:
             assert row["symmetry_hash"] == meta["canonical_hash"]
             assert json.loads(row["actual_defect_sites"]) == meta["removed_indices"]
             assert row["applied_rattling"] is None
-            assert row["rattling_seed"] is None    # sampling_seed not in summary.json yet
+            assert row["sampling_seed"] == meta["sampling_seed"] == 7
+            if meta.get("seed_index") is None:
+                assert row["rattling_seed"] is None
+            else:
+                assert json.loads(row["rattling_seed"]) == [
+                    7, meta["combo_index"], meta["path_index"], meta["image_index"],
+                    meta["seed_index"]]
             if meta["record_type"] == "base":
                 assert row["path_family"] is None and row["moving_atoms"] is None
             else:
@@ -449,6 +472,45 @@ class TestRegister:
                 assert row["path_fraction"] == meta["path_fraction"]
                 assert json.loads(row["moving_atoms"]) == meta["migration_source_indices"]
                 assert row["saddle_sign"] == meta["saddle_sign"]
+            # symmetry_reduction is off in this run
+            assert row["symmetry_multiplicity"] is None
+
+    def test_symmetry_multiplicity_column(self, tmp_path: Path):
+        """With symmetry_reduction every path row holds the sidecar's multiplicity and
+        the base row NULL. saddle_shift 0, 3 images: the hop is reduced by its
+        reversal to [0, 0.5] (t = 0, 0.25, 0.5); t = 0.25 stands for 4 hops x 2, the
+        midpoint for 4, the start seeds for the starts and ends of the 4 hops. The
+        base row's notes say that it is also the paths' start image."""
+        out, db_path = _run_registered(tmp_path, "sym_set", symmetry_reduction="true",
+                                       saddle_shift=0.0)
+        rows = _config_rows(db_path)
+        found, notes = {}, {}
+        for row in rows:
+            d = Path(row["calculation_dir"])
+            meta = json.loads((d / f"{d.name}.json").read_text())
+            assert row["symmetry_multiplicity"] == meta.get("symmetry_multiplicity")
+            assert row["notes"] == meta.get("notes")
+            found[(meta["record_type"], meta.get("image_index"))] = row["symmetry_multiplicity"]
+            notes[meta["record_type"]] = row["notes"]
+        assert found == {("base", None): None, ("path_image", 1): 8,
+                         ("path_image_seed", 1): 8, ("path_saddle", 2): 4,
+                         ("path_saddle_seed", 2): 4, ("path_start_seed", 0): 8}
+        assert notes["base"] == ("also the start image (fraction 0) of migration path(s) "
+                                 "direct:1 of this combination; no separate folder")
+        assert notes["path_image"] is None
+
+    def test_registration_with_rejected_image(self, tmp_path: Path):
+        """saddle_shift 1.5 Å: image 2 of the path fails the min-distance filter and
+        has no folder; the database gets one row per folder, none for it."""
+        out, db_path = _run_registered(tmp_path, "rej_set", path_images=8, saddle_shift=1.5)
+        metadata = json.loads((out / "metadata.json").read_text())
+        assert [r["image_index"] for r in metadata
+                if r["record_type"] == "rejected_path_image"] == [2]
+        folders = {d.name for d in out.iterdir() if (d / "POSCAR").is_file()}
+        rows = query(db_path, "SELECT * FROM ml_training_configuration")
+        assert len(rows) == len(folders) == 1 + 7 * 2
+        assert {Path(r["calculation_dir"]).name for r in rows} == folders
+        assert all(r["image_index"] != 2 for r in rows)
 
     def test_second_registration_fails_cleanly(self, generated):
         db_path = generated["db"]
@@ -460,9 +522,7 @@ class TestRegister:
         assert _count(db_path, "ml_training_sets") == 1
 
     def test_unique_calc_dir_without_marker(self, generated, tmp_path: Path):
-        copy = tmp_path / "copy"
-        shutil.copytree(generated["out"], copy, symlinks=True)
-        (copy / ML_DATABASE_JSON).unlink()
+        copy = _unregistered_copy(generated, tmp_path / "copy")
         db_path = tmp_path / "new.db"
         register_output_dir(copy, db_path=db_path, set_name="one", author="x")
         n = _count(db_path, "ml_training_configuration")
@@ -473,24 +533,72 @@ class TestRegister:
         assert _count(db_path, "ml_training_sets") == 1
         assert not (copy / ML_DATABASE_JSON).exists()
 
-    def test_rattling_seed_when_sampling_seed_known(self, generated, tmp_path: Path):
-        copy = tmp_path / "copy"
-        shutil.copytree(generated["out"], copy, symlinks=True)
-        (copy / ML_DATABASE_JSON).unlink()
-        summary = json.loads((copy / "summary.json").read_text())
-        summary["sampling_seed"] = 7
-        (copy / "summary.json").write_text(json.dumps(summary))
-        db_path = tmp_path / "new.db"
-        register_output_dir(copy, db_path=db_path, set_name="s", author="x")
-        rows = _rows(db_path, "SELECT rattling_seed, calculation_dir FROM "
+    def test_seeds_and_image_index_in_outputs(self, generated):
+        """summary.json and metadata.json carry sampling_seed; unrattled path images
+        carry image_index (per-row DB values: test_configuration_rows)."""
+        out = generated["out"]
+        summary = json.loads((out / "summary.json").read_text())
+        assert summary["sampling_seed"] == 7
+        assert (summary["min_rattle_A"], summary["max_rattle_A"]) == (0.02, 0.08)
+        metadata = json.loads((out / "metadata.json").read_text())
+        assert all(r["sampling_seed"] == 7 for r in metadata)
+        unrattled = [r for r in metadata if r.get("migration_target_family") is not None
+                     and r.get("seed_index") is None]
+        assert unrattled and all(isinstance(r["image_index"], int) for r in unrattled)
+
+    def test_rattled_structure_reproducible_from_rattling_seed(self, generated):
+        """rattling_seed + the sidecar amplitude + summary parameters + the unrattled
+        image POSCAR reproduce the rattled POSCAR."""
+        out, db_path = generated["out"], generated["db"]
+        summary = json.loads((out / "summary.json").read_text())
+        base = Structure.from_file(str(out / "base_structure.vasp"))
+        metas = {}
+        for d, sidecar in find_structure_dirs(out):
+            metas[d.resolve()] = json.loads(sidecar.read_text())
+        key = ("combo_index", "path_index", "image_index", "saddle_sign",
+               "migration_target_family")
+        unrattled = {tuple(m[k] for k in key): d for d, m in metas.items()
+                     if m.get("migration_target_family") is not None
+                     and m.get("seed_index") is None}
+        rows = query(db_path, "SELECT rattling_seed, calculation_dir FROM "
                               "ml_training_configuration WHERE rattling_seed IS NOT NULL")
         assert rows
         for row in rows:
             d = Path(row["calculation_dir"])
-            meta = json.loads((d / f"{d.name}.json").read_text())
-            assert json.loads(row["rattling_seed"]) == [
-                7, meta["combo_index"], meta["path_index"], meta["image_index"],
-                meta["seed_index"]]
+            meta = metas[d]
+            image = Structure.from_file(str(unrattled[tuple(meta[k] for k in key)] / "POSCAR"))
+            rng = np.random.default_rng(SeedSequence(json.loads(row["rattling_seed"])))
+            expected, indices = make_rattled_copy_near_vacancies(
+                image, base, tuple(meta["removed_indices"]), summary["perturb_radius_A"],
+                meta["max_random_displacement_A"], rng,
+                rattle_all=summary["migration_rattle_all"])
+            assert indices == meta["perturbed_atom_indices"]
+            rattled = Structure.from_file(str(d / "POSCAR"))
+            delta = expected.frac_coords - rattled.frac_coords
+            delta -= np.round(delta)
+            assert np.abs(delta).max() < 1e-8
+
+    def test_sidecar_seed_mismatch_rejected(self, generated, tmp_path: Path):
+        copy = _unregistered_copy(generated, tmp_path / "copy")
+        sub, sidecar = find_structure_dirs(copy)[0]
+        meta = json.loads(sidecar.read_text())
+        meta["sampling_seed"] = 8
+        sidecar.write_text(json.dumps(meta))
+        db_path = tmp_path / "new.db"
+        with pytest.raises(VASPDBError, match=rf"sampling_seed differs.*\(7\).*{sub.name} \(8\)"):
+            register_output_dir(copy, db_path=db_path, set_name="s", author="x")
+        assert not db_path.exists()
+
+    def test_summary_seed_used_for_sidecars_without_one(self, generated, tmp_path: Path):
+        copy = _unregistered_copy(generated, tmp_path / "copy")
+        for _, sidecar in find_structure_dirs(copy):
+            meta = json.loads(sidecar.read_text())
+            del meta["sampling_seed"]
+            sidecar.write_text(json.dumps(meta))
+        db_path = tmp_path / "new.db"
+        register_output_dir(copy, db_path=db_path, set_name="s", author="x")
+        rows = query(db_path, "SELECT sampling_seed FROM ml_training_configuration")
+        assert rows and all(r["sampling_seed"] == 7 for r in rows)
 
     def test_runner_aborts_on_taken_set_name(self, generated):
         out2 = generated["base"] / "out2"
@@ -545,12 +653,12 @@ class TestRegister:
         # db found through ../ml_database.json; the example OUTCAR has 20 atoms
         assert cr.collect(calc, 0) == "failed"
         assert "20 force rows" in caplog.text
-        row = _rows(db_path, "SELECT * FROM ml_training_configuration "
+        row = query(db_path, "SELECT * FROM ml_training_configuration "
                              "WHERE calculation_dir = ?", (str(calc.resolve()),))[0]
         assert row["status"] == "failed" and row["calculated_at"]
         assert row["forces_eV_per_A"] is None
         assert row["free_energy_eV"] == pytest.approx(-95.68912895)
-        others = _rows(db_path, "SELECT status FROM ml_training_configuration "
+        others = query(db_path, "SELECT status FROM ml_training_configuration "
                                 "WHERE calculation_dir != ?", (str(calc.resolve()),))
         assert {r["status"] for r in others} == {"pending"}
 
@@ -567,28 +675,8 @@ class TestRegister:
 # collect_result: the example OUTCAR (VASP 6.6.1, Ni12Se8, 20 atoms, converged)
 # ---------------------------------------------------------------------------
 
-_NISE_LATTICE = [[5.945795683, 0.0, 0.0],
-                 [-8.918693524, 3.014597281, 0.0],
-                 [0.0, 0.0, 29.631476309]]
-_NISE_CART = [
-    [-0.87189, 1.02547, 6.87386], [1.42782, 0.25099, 10.05841],
-    [-2.30226, 1.02547, 9.00990], [-0.78790, 1.02547, 11.10693],
-    [1.51180, 0.25099, 14.29148], [-2.21828, 1.02547, 13.24296],
-    [-0.70392, 1.02547, 15.34000], [1.59579, 0.25099, 18.52455],
-    [-2.13429, 1.02547, 17.47603], [-0.61993, 1.02547, 19.57306],
-    [1.67977, 0.25099, 22.75762], [-2.05031, 1.02547, 21.70910],
-    [-3.14489, 1.77217, 6.91999], [-0.02925, 1.77217, 8.96377],
-    [-3.06091, 1.77217, 11.15306], [0.05473, 1.77217, 13.19684],
-    [-2.97692, 1.77217, 15.38612], [0.13871, 1.77217, 17.42990],
-    [-2.89294, 1.77217, 19.61919], [0.22270, 1.77217, 21.66297],
-]
 _FIRST_FORCE = [-0.483095, -0.474953, 0.625615]
 _IN_KB = [-15.97488, -16.36165, -6.35581, 4.14452, 0.80305, -2.47689]  # XX YY ZZ XY YZ ZX
-
-
-def _nise() -> Structure:
-    return Structure(Lattice(_NISE_LATTICE), ["Ni"] * 12 + ["Se"] * 8, _NISE_CART,
-                     coords_are_cartesian=True)
 
 
 @pytest.fixture
@@ -597,7 +685,7 @@ def nise_calc(tmp_path: Path) -> dict:
     out = tmp_path / "out"
     calc = out / "calc"
     calc.mkdir(parents=True)
-    structure = _nise()
+    structure = nise_structure()
     structure.to(fmt="poscar", filename=str(calc / "POSCAR"))
     shutil.copy(OUTCAR_EXAMPLE, calc / "OUTCAR")
     db_path = tmp_path / "ml.db"
@@ -610,7 +698,7 @@ def nise_calc(tmp_path: Path) -> dict:
 
 
 def _config_row(db_path: Path) -> sqlite3.Row:
-    return _rows(db_path, "SELECT * FROM ml_training_configuration")[0]
+    return _config_rows(db_path)[0]
 
 
 class TestCollect:
@@ -669,7 +757,7 @@ class TestCollect:
         assert exc.value.code == 1
 
     def test_atom_count_mismatch(self, nise_calc):
-        structure = _nise()
+        structure = nise_structure()
         structure.remove_sites([19])
         structure.to(fmt="poscar", filename=str(nise_calc["calc"] / "POSCAR"))
         assert cr.collect(nise_calc["calc"], 0) == "failed"
@@ -708,7 +796,7 @@ class TestCollect:
             assert row[col] is None, col
 
     def test_poscar_hash_mismatch(self, nise_calc, caplog):
-        structure = _nise()
+        structure = nise_structure()
         structure.translate_sites([0], [0.1, 0.0, 0.0], frac_coords=False)
         structure.to(fmt="poscar", filename=str(nise_calc["calc"] / "POSCAR"))
         assert cr.collect(nise_calc["calc"], 0) == "failed"

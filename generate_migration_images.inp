@@ -27,7 +27,12 @@ max_assignments  = 5          # source→vacancy assignments per combo      (def
 path_images      = 8          # images along each path (>= 2)            (default: 5)
 saddle_shift     = 0.15       # perpendicular saddle-point shift (Å)     (default: 0.15)
 both_saddle_sides = false     # write both + and - saddle images         (default: false)
-sampling_seed    = 42      # random seed for reproducible rattling    (default: 12345)
+sampling_seed    = 42      # random seed for reproducible rattling    (default: 42)
+symmetry_reduction = true    # write one of each set of symmetry-equivalent paths, each only on
+                              # the part symmetry does not repeat; false = every path (default: false)
+symmetry_tolerance_A = 0.1    # with symmetry_reduction: largest per-site distance (Å) in the checks
+                              # that verify the reduction; keep it below half the step
+                              # between neighbouring images                          (default: 0.1)
 
 # Rattling — set seeds_per_image = 0 to disable rattling entirely (default: 0)
 seeds_per_image  = 8          # rattled copies per path image

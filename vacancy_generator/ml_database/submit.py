@@ -107,8 +107,7 @@ import sys
 import textwrap
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..config import DatabaseSetup, MigrationRunConfig, SlurmSetup
@@ -125,6 +124,7 @@ from .db_interface import (
     read_only,
     record_submission,
     update_configuration_status,
+    utc_now,
 )
 from .logging_setup import setup_logging
 from .precheck import Runner, environment_report
@@ -432,7 +432,7 @@ def _action(config: MLConfiguration, rerun_failed: bool, db_path: Path,
 
 @dataclass
 class SubmitSummary:
-    """Counts of one call; `submitted` holds (config_index, job id or None in a dry run)."""
+    """Counts of one call."""
     training_set: MLTrainingSet
     n_configurations: int
     dry_run: bool = False
@@ -443,9 +443,10 @@ class SubmitSummary:
     queued: int = 0                  # job pending in SLURM
     marked_running: int = 0          # pending -> running written in this call
     released: int = 0                # held jobs released (not new submissions)
-    recovered: list[tuple[int | None, int]] = field(default_factory=list)
-    collected: list[str] = field(default_factory=list)   # status written per collect
-    submitted: list[tuple[int | None, int | None]] = field(default_factory=list)
+    recovered: int = 0               # queued jobs recorded (submitted by an earlier call)
+    collected: int = 0               # results collected in this call
+    collected_completed: int = 0     # of collected: status 'completed'
+    submitted: int = 0               # submissions (would be, in a dry run)
     reruns: int = 0                  # of submitted: reset first
     left_to_submit: int = 0          # need a submission, not submitted in this call
     max_jobs: int | None = None      # --max-jobs: cap on the set's jobs in SLURM
@@ -463,7 +464,7 @@ class SubmitSummary:
     def format(self) -> str:
         ts = self.training_set
         dry = " (dry run)" if self.dry_run else ""
-        n_ok = self.collected.count("completed")
+        n_ok = self.collected_completed
         rows = [
             ("completed", self.completed, ""),
             ("failed", self.failed,
@@ -475,13 +476,13 @@ class SubmitSummary:
              f"{self.marked_running} set to 'running' now" if self.marked_running else ""),
             ("pending in SLURM (queued)", self.queued,
              f"{self.released} released now" if self.released else ""),
-            (f"collected now{dry}", len(self.collected),
-             f"{n_ok} completed, {len(self.collected) - n_ok} failed"
+            (f"collected now{dry}", self.collected,
+             f"{n_ok} completed, {self.collected - n_ok} failed"
              if self.collected and not self.dry_run else ""),
-            (f"queued job recorded now{dry}", len(self.recovered),
+            (f"queued job recorded now{dry}", self.recovered,
              "submitted by an interrupted earlier call" if self.recovered else ""),
             ("would be submitted now (dry run)" if self.dry_run else "submitted now",
-             len(self.submitted), f"{self.reruns} of them reruns" if self.reruns else ""),
+             self.submitted, f"{self.reruns} of them reruns" if self.reruns else ""),
             ("left to submit", self.left_to_submit,
              ("run the command again (e.g. from cron) to top the queue up to "
               f"{self.max_jobs}" if self.max_jobs is not None
@@ -497,14 +498,10 @@ class SubmitSummary:
         if self.max_jobs is not None:
             done = "would be submitted" if self.dry_run else "submitted now"
             lines.append(f"  queue cap (--max-jobs) {self.max_jobs}: {self.active} active, "
-                         f"{self.free_slots} free, {len(self.submitted)} {done}")
+                         f"{self.free_slots} free, {self.submitted} {done}")
         if self.error:
             lines.append(f"Stopped: {self.error}")
         return "\n".join(lines)
-
-
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 class _Stop(Exception):
@@ -553,11 +550,11 @@ def _adopt(config: MLConfiguration, queue: Queue, db_path: Path,
         log.info("Would record queued job %d of %s (not in the database)", job.job_id,
                  label)
     else:
-        record_submission(db_path, config.configuration_id, job.job_id, _now(),
+        record_submission(db_path, config.configuration_id, job.job_id, utc_now(),
                           reset=reset)
         log.warning("%s: queued job %d was not in the database (an earlier submit "
                     "stopped before recording it) — recorded", label, job.job_id)
-    summary.recovered.append((config.config_index, job.job_id))
+    summary.recovered += 1
     if job.held:
         _release(job.job_id, label, summary.dry_run)
     return True
@@ -573,7 +570,7 @@ def _submit_one(config: MLConfiguration, decision: Decision, slurm: SlurmSetup,
         log.info("Would submit %s%s", label, " (rerun)" if rerun else "")
         if not shown_script:
             log.info("Job script of %s:\n%s", label, script)
-        summary.submitted.append((config.config_index, None))
+        summary.submitted += 1
         summary.reruns += rerun
         return
     script_path = Path(config.calculation_dir) / JOB_SCRIPT
@@ -583,10 +580,10 @@ def _submit_one(config: MLConfiguration, decision: Decision, slurm: SlurmSetup,
     except (SlurmError, OSError) as exc:
         summary.left_to_submit += 1
         raise _Stop(f"submitting {label} failed: {exc} — its row is unchanged; "
-                    f"{len(summary.submitted)} job(s) were submitted before; run the "
+                    f"{summary.submitted} job(s) were submitted before; run the "
                     "command again to continue") from exc
     try:
-        record_submission(db_path, config.configuration_id, job_id, _now(), reset=rerun)
+        record_submission(db_path, config.configuration_id, job_id, utc_now(), reset=rerun)
     except (VASPDBError, sqlite3.Error) as exc:
         try:
             cancel_job(job_id)
@@ -598,7 +595,7 @@ def _submit_one(config: MLConfiguration, decision: Decision, slurm: SlurmSetup,
         summary.left_to_submit += 1
         raise _Stop(f"{label}: the database write after sbatch failed ({exc}); "
                     f"{undo}") from exc
-    summary.submitted.append((config.config_index, job_id))
+    summary.submitted += 1
     summary.reruns += rerun
     log.info("Submitted %s -> SLURM job %d", label, job_id)
     _release(job_id, label, dry_run=False)
@@ -608,7 +605,7 @@ def _collect(config: MLConfiguration, db_path: Path, summary: SubmitSummary) -> 
     label = _label(config)
     if summary.dry_run:
         log.info("Would collect the finished OUTCAR of %s", label)
-        summary.collected.append("?")
+        summary.collected += 1
         return
     from .collect_result import collect  # pymatgen: imported only when needed
 
@@ -617,7 +614,8 @@ def _collect(config: MLConfiguration, db_path: Path, summary: SubmitSummary) -> 
         status = collect(config.calculation_dir, 0, db_path)
     except (OSError, VASPDBError, sqlite3.Error, ValueError) as exc:
         raise _Stop(f"collecting {label} failed: {exc}") from exc
-    summary.collected.append(status)
+    summary.collected += 1
+    summary.collected_completed += status == "completed"
     log.info("Collected %s: %s", label, status)
 
 
@@ -672,11 +670,11 @@ def submit_training_set(
                     _collect(config, db_path, summary)
                 case _:                                    # submit / rerun
                     free = summary.free_slots
-                    if free is not None and len(summary.submitted) >= free:
+                    if free is not None and summary.submitted >= free:
                         summary.left_to_submit += 1
                     else:
                         _submit_one(config, decision, slurm, db_path, summary,
-                                    shown_script=bool(summary.submitted))
+                                    shown_script=summary.submitted > 0)
         except (_Stop, UnknownJobState, SlurmError, VASPDBError, sqlite3.Error) as exc:
             summary.error = str(exc)
             summary.not_checked = len(configurations) - pos - 1

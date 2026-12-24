@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS ml_training_configuration (
     path_fraction REAL,             -- progress along the path, 0.0 = start, 1.0 = end
     moving_atoms TEXT,              -- JSON list of the atoms that hop, same order as the vacancies in actual_defect_sites; indices count from 0 and refer to ml_training_sets.base_structure_hdf5
     saddle_sign INTEGER CHECK(saddle_sign IS NULL OR saddle_sign IN (-1, 1)), -- side to which the path is bent at the saddle point
+    symmetry_multiplicity INTEGER CHECK(symmetry_multiplicity IS NULL OR symmetry_multiplicity >= 1), -- generator option symmetry_reduction: number of enumerated path structures this one stands for (itself included), e.g. for weighting; NULL without the option and for base structures
 
     -- ---- Structural data: similarity ----
     soap_descriptor BLOB,           -- stored SOAP descriptor for similarity checking against other configurations
@@ -55,6 +56,7 @@ CREATE TABLE IF NOT EXISTS ml_training_configuration (
 
     -- ---- Metadata: identification and generation ----
     config_index INTEGER,           -- sequential index within the training set, assigned automatically by trigger
+    sampling_seed INTEGER,          -- sampling_seed of the generation run that wrote this structure (every row, rattled or not); rattled rows also hold it as first element of rattling_seed
     rattling_seed TEXT,             -- migration images: JSON list [sampling_seed, combo_index, path_index, image_index, seed_index], e.g. '[42, 1, 3, 4, 2]'; NULL if not rattled; format for the seeded/mlip modes is open
 
     -- ---- Metadata: use in training ----

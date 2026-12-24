@@ -19,8 +19,6 @@ STATUS_MISSING = "missing"
 STATUS_UNPARSABLE = "unparsable"
 STATUS_UNCONVERGED = "unconverged"
 
-VALID_STATUSES = (STATUS_OK, STATUS_MISSING, STATUS_UNPARSABLE, STATUS_UNCONVERGED)
-
 # Preferred CSV column order for the DFT results table. Purely cosmetic: keys not
 # listed here are appended alphabetically by ``save_metadata_csv``.
 DFT_FIELD_ORDER = [

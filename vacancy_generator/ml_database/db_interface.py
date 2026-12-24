@@ -40,6 +40,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +64,6 @@ class ConfigurationNotFoundError(VASPDBError):
 # Same values as dft_calculations.status in vasp_pipeline.
 CONFIGURATION_STATUSES: tuple[str, ...] = (
     "pending", "running", "completed", "failed", "cancelled")
-_TERMINAL_STATUSES: tuple[str, ...] = ("completed", "failed", "cancelled")
 
 TRAINING_SET_STATUSES: tuple[str, ...] = (
     "planned", "generating", "calculating", "completed", "failed", "paused")
@@ -83,6 +83,11 @@ def _check_status(status: str, allowed: tuple[str, ...], what: str) -> None:
 def _calc_dir_key(calc_dir: str | Path) -> str:
     """calculation_dir as stored and compared: the resolved absolute path."""
     return str(Path(calc_dir).resolve())
+
+
+def utc_now() -> str:
+    """The current time as stored in calculated_at / submitted_at (ISO 8601, UTC)."""
+    return datetime.now(UTC).isoformat()
 
 
 # ── Dataclasses ───────────────────────────────────────────────────────────────
@@ -125,7 +130,9 @@ class ConfigurationSpec:
     path_fraction: float | None = None
     moving_atoms: tuple[int, ...] | None = None
     saddle_sign: int | None = None
+    symmetry_multiplicity: int | None = None
     rattling_seed: tuple[int, ...] | None = None
+    sampling_seed: int | None = None
     status: str = "pending"
     notes: str | None = None
 
@@ -186,7 +193,8 @@ _CONFIGURATION_SPEC_COLUMNS: tuple[str, ...] = (
     "structure_hdf5", "structure_hash", "calculation_dir", "cell_formula",
     "defect_category", "defect_site", "symmetry_hash", "actual_defect_sites",
     "applied_rattling", "path_family", "path_index", "image_index", "path_fraction",
-    "moving_atoms", "saddle_sign", "rattling_seed", "status", "notes",
+    "moving_atoms", "saddle_sign", "symmetry_multiplicity", "rattling_seed", "sampling_seed",
+    "status", "notes",
 )
 _JSON_LIST_COLUMNS = frozenset({"actual_defect_sites", "moving_atoms", "rattling_seed"})
 
@@ -200,6 +208,14 @@ _TRAINING_SET_SPEC_COLUMNS: tuple[str, ...] = (
 # Submission columns (submit.py), added to the schema after the first databases were
 # built; check_database names them when a database lacks them.
 _SUBMISSION_COLUMNS: tuple[str, ...] = ("slurm_job_id", "submitted_at")
+
+# Columns added to the schema after the first databases were built, with what the
+# database predates; check_database adds the reason to its "outdated" error.
+_LATER_COLUMNS: dict[str, str] = {
+    **{col: "job submission" for col in _SUBMISSION_COLUMNS},
+    "sampling_seed": "the sampling_seed column",
+    "symmetry_multiplicity": "the symmetry_multiplicity column",
+}
 
 # What check_database requires (the union of everything this module reads/writes).
 _REQUIRED_COLUMNS: dict[str, frozenset[str]] = {
@@ -281,6 +297,15 @@ def _connect(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def _fetch(db_path: str | Path, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+    """All rows of one read query, on a connection of its own (closed again)."""
+    conn = _connect(db_path)
+    try:
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
 # ── Database creation and health check ───────────────────────────────────────
 
 def schema_files(schema_dir: str | Path = SCHEMA_DIR) -> list[Path]:
@@ -342,9 +367,11 @@ def check_database(db_path: str | Path) -> None:
             missing = sorted(needed - present)
             if missing:
                 hint = ""
-                if set(missing) & set(_SUBMISSION_COLUMNS):
-                    hint = (" (the database was created before job submission was "
-                            "added; there is no migration)")
+                added = sorted({_LATER_COLUMNS[c] for c in missing if c in _LATER_COLUMNS})
+                if added:
+                    verb = "was" if len(added) == 1 else "were"
+                    hint = (f" (the database was created before {' and '.join(added)} "
+                            f"{verb} added; there is no migration)")
                 raise VASPDBError(
                     f"Database {db_path} is outdated: table {table} is missing columns: "
                     f"{', '.join(missing)}{hint} — build a new database from "
@@ -369,12 +396,8 @@ def check_database(db_path: str | Path) -> None:
 
 def set_name_exists(db_path: str | Path, set_name: str) -> bool:
     """Whether a training set with this name exists (set_name is UNIQUE)."""
-    conn = _connect(db_path)
-    try:
-        return conn.execute("SELECT 1 FROM ml_training_sets WHERE set_name = ?",
-                            (set_name,)).fetchone() is not None
-    finally:
-        conn.close()
+    return bool(_fetch(db_path, "SELECT 1 FROM ml_training_sets WHERE set_name = ?",
+                       (set_name,)))
 
 
 _TRAINING_SET_COLUMNS = (
@@ -384,33 +407,20 @@ _TRAINING_SET_COLUMNS = (
 
 
 def get_training_set(db_path: str | Path, training_set_id: int) -> MLTrainingSet:
-    conn = _connect(db_path)
-    try:
-        row = conn.execute(
-            f"SELECT {_TRAINING_SET_COLUMNS} FROM ml_training_sets "
-            "WHERE MLTrainingSetId = ?",
-            (training_set_id,),
-        ).fetchone()
-    finally:
-        conn.close()
-    if row is None:
+    rows = _fetch(db_path, f"SELECT {_TRAINING_SET_COLUMNS} FROM ml_training_sets "
+                           "WHERE MLTrainingSetId = ?", (training_set_id,))
+    if not rows:
         raise TrainingSetNotFoundError(f"Training set {training_set_id} not found")
-    return _training_set_from_row(row)
+    return _training_set_from_row(rows[0])
 
 
 def get_training_set_by_name(db_path: str | Path, set_name: str) -> MLTrainingSet:
     """The training set called set_name (UNIQUE); TrainingSetNotFoundError if none."""
-    conn = _connect(db_path)
-    try:
-        row = conn.execute(
-            f"SELECT {_TRAINING_SET_COLUMNS} FROM ml_training_sets WHERE set_name = ?",
-            (set_name,),
-        ).fetchone()
-    finally:
-        conn.close()
-    if row is None:
+    rows = _fetch(db_path, f"SELECT {_TRAINING_SET_COLUMNS} FROM ml_training_sets "
+                           "WHERE set_name = ?", (set_name,))
+    if not rows:
         raise TrainingSetNotFoundError(f"No training set named {set_name!r} in {db_path}")
-    return _training_set_from_row(row)
+    return _training_set_from_row(rows[0])
 
 
 def _training_set_from_row(row: sqlite3.Row) -> MLTrainingSet:
@@ -452,6 +462,9 @@ def _validate_configuration(spec: ConfigurationSpec) -> None:
                          f"allowed: {', '.join(PATH_FAMILIES)}")
     if spec.saddle_sign not in (None, -1, 1):
         raise ValueError(f"Invalid saddle_sign {spec.saddle_sign!r}; allowed: -1, 1")
+    if spec.symmetry_multiplicity is not None and spec.symmetry_multiplicity < 1:
+        raise ValueError(f"Invalid symmetry_multiplicity {spec.symmetry_multiplicity!r}; "
+                         "must be >= 1")
 
 
 def create_training_set_with_configurations(
@@ -537,48 +550,28 @@ def _configuration_from_row(row: sqlite3.Row) -> MLConfiguration:
 
 def get_configuration(db_path: str | Path, config_id: int) -> MLConfiguration:
     """One configuration by id; ConfigurationNotFoundError if there is none."""
-    conn = _connect(db_path)
-    try:
-        row = conn.execute(
-            f"SELECT {_CONFIGURATION_COLUMNS} FROM ml_training_configuration "
-            "WHERE MLTrainingConfigurationId = ?",
-            (config_id,),
-        ).fetchone()
-    finally:
-        conn.close()
-    if row is None:
+    rows = _fetch(db_path, f"SELECT {_CONFIGURATION_COLUMNS} FROM ml_training_configuration "
+                           "WHERE MLTrainingConfigurationId = ?", (config_id,))
+    if not rows:
         raise ConfigurationNotFoundError(f"Configuration {config_id} not found")
-    return _configuration_from_row(row)
+    return _configuration_from_row(rows[0])
 
 
 def get_configuration_by_calc_dir(
     db_path: str | Path, calc_dir: str | Path,
 ) -> MLConfiguration | None:
     """The configuration whose calculation_dir is calc_dir (resolved), or None."""
-    conn = _connect(db_path)
-    try:
-        row = conn.execute(
-            f"SELECT {_CONFIGURATION_COLUMNS} FROM ml_training_configuration "
-            "WHERE calculation_dir = ?",
-            (_calc_dir_key(calc_dir),),
-        ).fetchone()
-        return None if row is None else _configuration_from_row(row)
-    finally:
-        conn.close()
+    rows = _fetch(db_path, f"SELECT {_CONFIGURATION_COLUMNS} FROM ml_training_configuration "
+                           "WHERE calculation_dir = ?", (_calc_dir_key(calc_dir),))
+    return _configuration_from_row(rows[0]) if rows else None
 
 
 def get_configurations(db_path: str | Path, training_set_id: int) -> list[MLConfiguration]:
     """All configurations of a training set, by config_index."""
-    conn = _connect(db_path)
-    try:
-        rows = conn.execute(
-            f"SELECT {_CONFIGURATION_COLUMNS} FROM ml_training_configuration "
-            "WHERE MLTrainingSetId = ? ORDER BY config_index",
-            (training_set_id,),
-        ).fetchall()
-        return [_configuration_from_row(row) for row in rows]
-    finally:
-        conn.close()
+    rows = _fetch(db_path, f"SELECT {_CONFIGURATION_COLUMNS} FROM ml_training_configuration "
+                           "WHERE MLTrainingSetId = ? ORDER BY config_index",
+                  (training_set_id,))
+    return [_configuration_from_row(row) for row in rows]
 
 
 def _update_status(
@@ -613,6 +606,15 @@ def _update_status(
         )
 
 
+def _status_fields(status: str, calculated_at: str | None) -> dict[str, Any]:
+    """The checked status, plus calculated_at if given, as columns for _update_status."""
+    _check_status(status, CONFIGURATION_STATUSES, "configuration")
+    fields: dict[str, Any] = {"status": status}
+    if calculated_at is not None:
+        fields["calculated_at"] = calculated_at
+    return fields
+
+
 def _require_configuration(conn: sqlite3.Connection, config_id: int) -> None:
     if conn.execute("SELECT 1 FROM ml_training_configuration "
                     "WHERE MLTrainingConfigurationId = ?", (config_id,)).fetchone() is None:
@@ -631,10 +633,7 @@ def update_configuration_status(
     Set the status (and calculated_at if given) of one configuration. Without
     force a non-terminal status does not overwrite a terminal one.
     """
-    _check_status(status, CONFIGURATION_STATUSES, "configuration")
-    fields: dict[str, Any] = {"status": status}
-    if calculated_at is not None:
-        fields["calculated_at"] = calculated_at
+    fields = _status_fields(status, calculated_at)
     with _transaction(db_path) as conn:
         _require_configuration(conn, config_id)
         _update_status(conn, config_id, fields, force=force)
@@ -672,10 +671,7 @@ def record_configuration_result(
     and the result columns (energies, forces, stress, convergence, largest force,
     OUTCAR, cores and cost). result None: the result columns stay as they are.
     """
-    _check_status(status, CONFIGURATION_STATUSES, "configuration")
-    fields: dict[str, Any] = {"status": status}
-    if calculated_at is not None:
-        fields["calculated_at"] = calculated_at
+    fields = _status_fields(status, calculated_at)
     with _transaction(db_path) as conn:
         _require_configuration(conn, config_id)
         if result is not None:
@@ -703,15 +699,12 @@ def record_submission(
     reset = False: the status goes through the terminal-state guard (not forced as in
     vasp_pipeline): a terminal status stays, the job id is still stored.
     """
-    cleared = ", ".join(f"{col} = NULL" for col in _CONFIGURATION_RESULT_COLUMNS)
     with _transaction(db_path) as conn:
         _require_configuration(conn, config_id)
         if reset:
-            conn.execute(
-                f"UPDATE ml_training_configuration SET {cleared}, status = 'pending', "
-                "calculated_at = NULL WHERE MLTrainingConfigurationId = ?",
-                (config_id,),
-            )
+            _update_result(conn, config_id, ConfigurationResult())   # all NULL
+            _update_status(conn, config_id, {"status": "pending", "calculated_at": None},
+                           force=True)
         conn.execute(
             "UPDATE ml_training_configuration SET slurm_job_id = ?, submitted_at = ? "
             "WHERE MLTrainingConfigurationId = ?",

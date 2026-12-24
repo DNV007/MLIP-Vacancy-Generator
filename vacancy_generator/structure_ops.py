@@ -8,10 +8,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from pymatgen.core import Element, Structure
 
-from .structure_utils import (
-    minimum_image_cartesian_distance,
-    minimum_image_cartesian_vector,
-)
+from .structure_utils import minimum_image_cartesian_distance
 
 
 def remove_sites_from_structure(structure: Structure,
@@ -46,26 +43,17 @@ def classify_vacancy_topology(
         return "single"
 
     lattice_matrix = np.array(structure.lattice.matrix)
-    distances = []
-    for i, idx_i in enumerate(combo):
-        row = []
-        for j, idx_j in enumerate(combo):
-            if i == j:
-                continue
-            vec = minimum_image_cartesian_vector(
-                lattice_matrix,
-                structure[idx_i].frac_coords,
-                structure[idx_j].frac_coords,
-            )
-            row.append(float(np.linalg.norm(vec)))
-        distances.append(sorted(row))
-
-    nearest = [row[0] for row in distances if row]
-    if not nearest:
-        return "isolated"
-    threshold = adjacency_factor * float(min(nearest))
-
     n = len(combo)
+    # minimum-image distance of every vacancy pair, computed once
+    pair_distances = {
+        (i, j): minimum_image_cartesian_distance(
+            lattice_matrix, structure[combo[i]].frac_coords, structure[combo[j]].frac_coords)
+        for i in range(n) for j in range(i + 1, n)
+    }
+    if not pair_distances:
+        return "isolated"
+    threshold = adjacency_factor * min(pair_distances.values())
+
     parent = list(range(n))
 
     def find(x: int) -> int:
@@ -79,15 +67,9 @@ def classify_vacancy_topology(
         if ra != rb:
             parent[rb] = ra
 
-    for i in range(n):
-        for j in range(i + 1, n):
-            vec = minimum_image_cartesian_vector(
-                lattice_matrix,
-                structure[combo[i]].frac_coords,
-                structure[combo[j]].frac_coords,
-            )
-            if float(np.linalg.norm(vec)) <= threshold:
-                union(i, j)
+    for (i, j), distance in pair_distances.items():
+        if distance <= threshold:
+            union(i, j)
 
     comps: Dict[int, int] = defaultdict(int)
     for i in range(n):

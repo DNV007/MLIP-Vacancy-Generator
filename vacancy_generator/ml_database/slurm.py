@@ -1,7 +1,7 @@
 # coding: utf-8
 # Copied from vasp_pipeline/core/slurm.py (convergence_calcs, commit c595414, 2026-12-21).
 # Source file had no uncommitted changes at copy time.
-# Changes: none. (Not used yet; kept for submitting the single-point jobs later.)
+# Changes: none. (Used by submit.py: job status, scancel, mail and VASP run lines.)
 """
 SLURM interface for the VASP pipeline.
 

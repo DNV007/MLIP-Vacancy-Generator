@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import os
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from pymatgen.core import Structure
@@ -19,12 +19,18 @@ from .records import (
     SeedRecord,
 )
 
+# The defect-free working cell (the supercell if one was built), written by the
+# migration runner into the output directory itself, not a subfolder, so it is
+# never taken for a structure.
+BASE_STRUCTURE_FILE = "base_structure.vasp"
+
 # Canonical CSV column order for human-readable spreadsheet output.
 _METADATA_FIELD_ORDER = [
     "record_type",
     "defect_class",
     "combo_index",
     "seed_index",
+    "sampling_seed",
     "canonical_hash",
     "poscar_file",
     "extxyz_file",
@@ -48,7 +54,10 @@ _METADATA_FIELD_ORDER = [
     "migration_source_indices",
     "migration_vacancy_indices",
     "saddle_sign",
+    "symmetry_multiplicity",
+    "path_t_max",
     "dataset_type",
+    "notes",
 ]
 
 
@@ -188,17 +197,67 @@ def _round_target_points(target_points: Optional[List[np.ndarray]]) -> List[list
     return [np.round(tp, 8).tolist() for tp in target_points]
 
 
+# The field helpers below only collect keyword arguments: the JSON key order follows
+# the record dataclass, the CSV column order _METADATA_FIELD_ORDER.
+
+def _file_fields(poscar_name: str, extxyz_name: Optional[str]) -> Dict[str, str]:
+    return {"poscar_file": poscar_name, "extxyz_file": extxyz_name or ""}
+
+
+def _filter_fields(passed: bool, reason: Optional[dict]) -> Dict[str, Any]:
+    """Result of the min-distance filter."""
+    return {
+        "distance_filter_passed": passed,
+        "distance_filter_reason": json.dumps(reason) if reason else "",
+    }
+
+
+def _perturbation_fields(perturb_radius: float, amplitude: float,
+                         perturbed_indices: List[int]) -> Dict[str, Any]:
+    return {
+        "perturb_radius_A": perturb_radius,
+        "max_random_displacement_A": float(amplitude),
+        "perturbed_atom_indices": perturbed_indices,
+    }
+
+
+def _migration_fields(path_index: int,
+                      image_index: int,
+                      path_fraction: float,
+                      source_indices: Tuple[int, ...],
+                      vacancy_indices: Tuple[int, ...],
+                      target_family: str,
+                      target_points: Optional[List[np.ndarray]],
+                      saddle_sign: int,
+                      symmetry_multiplicity: Optional[int],
+                      path_t_max: Optional[float]) -> Dict[str, Any]:
+    """Fields of a migration-path image, shared by the image and its rattled seeds."""
+    return {
+        "migration_target_family": target_family,
+        "migration_target_points_A": _round_target_points(target_points),
+        "path_index": path_index,
+        "image_index": image_index,
+        "path_fraction": float(path_fraction),
+        "migration_source_indices": list(source_indices),
+        "migration_vacancy_indices": list(vacancy_indices),
+        "saddle_sign": saddle_sign,
+        "symmetry_multiplicity": symmetry_multiplicity,
+        "path_t_max": path_t_max,
+    }
+
+
 def build_base_record(ctx: ComboContext,
                       poscar_name: str,
-                      extxyz_name: Optional[str]) -> BaseRecord:
-    """Build the metadata record for an unperturbed base defect structure."""
+                      extxyz_name: Optional[str],
+                      passed: bool = True,
+                      reason: Optional[dict] = None) -> BaseRecord:
+    """Build the metadata record for an unperturbed base defect structure
+    (``passed`` / ``reason``: min-distance filter; failed -> ``rejected_base``)."""
     return BaseRecord(
         **ctx.common_fields(),
-        record_type="base",
-        poscar_file=poscar_name,
-        extxyz_file=extxyz_name or "",
-        distance_filter_passed=True,
-        distance_filter_reason="",
+        record_type="base" if passed else "rejected_base",
+        **_file_fields(poscar_name, extxyz_name),
+        **_filter_fields(passed, reason),
     )
 
 
@@ -216,13 +275,9 @@ def build_seed_record(ctx: ComboContext,
         **ctx.common_fields(),
         record_type="seed" if passed else "rejected_seed",
         seed_index=seed_offset,
-        poscar_file=poscar_name,
-        extxyz_file=extxyz_name or "",
-        perturb_radius_A=perturb_radius,
-        max_random_displacement_A=float(amplitude),
-        perturbed_atom_indices=perturbed_indices,
-        distance_filter_passed=passed,
-        distance_filter_reason=json.dumps(reason) if reason else "",
+        **_file_fields(poscar_name, extxyz_name),
+        **_perturbation_fields(perturb_radius, amplitude, perturbed_indices),
+        **_filter_fields(passed, reason),
     )
 
 
@@ -231,6 +286,7 @@ def build_migration_record(
     poscar_name: str,
     extxyz_name: Optional[str],
     path_index: int,
+    image_index: int,
     path_fraction: float,
     source_indices: Tuple[int, ...],
     vacancy_indices: Tuple[int, ...],
@@ -238,22 +294,21 @@ def build_migration_record(
     target_points: Optional[List[np.ndarray]],
     saddle_sign: int,
     record_type: str,
+    symmetry_multiplicity: Optional[int] = None,
+    path_t_max: Optional[float] = None,
+    passed: bool = True,
+    reason: Optional[dict] = None,
 ) -> MigrationRecord:
-    """Build metadata for one migration-path image."""
+    """Build metadata for one migration-path image (``passed`` / ``reason``: result of
+    the min-distance filter; a failed image becomes ``rejected_<record_type>``)."""
     return MigrationRecord(
         **ctx.common_fields(),
-        record_type=record_type,
-        poscar_file=poscar_name,
-        extxyz_file=extxyz_name or "",
-        migration_target_family=target_family,
-        migration_target_points_A=_round_target_points(target_points),
-        distance_filter_passed=True,
-        distance_filter_reason="",
-        path_index=path_index,
-        path_fraction=float(path_fraction),
-        migration_source_indices=list(source_indices),
-        migration_vacancy_indices=list(vacancy_indices),
-        saddle_sign=saddle_sign,
+        record_type=record_type if passed else f"rejected_{record_type}",
+        **_file_fields(poscar_name, extxyz_name),
+        **_filter_fields(passed, reason),
+        **_migration_fields(path_index, image_index, path_fraction, source_indices,
+                            vacancy_indices, target_family, target_points, saddle_sign,
+                            symmetry_multiplicity, path_t_max),
     )
 
 
@@ -276,25 +331,18 @@ def build_migration_seed_record(
     perturbed_indices: List[int],
     passed: bool,
     reason: Optional[dict],
+    symmetry_multiplicity: Optional[int] = None,
+    path_t_max: Optional[float] = None,
 ) -> MigrationSeedRecord:
     """Build metadata for one rattled seed of a migration-path image."""
     return MigrationSeedRecord(
         **ctx.common_fields(),
         record_type=f"{base_record_type}_seed" if passed else f"rejected_{base_record_type}_seed",
         seed_index=seed_offset,
-        poscar_file=poscar_name,
-        extxyz_file=extxyz_name or "",
-        perturb_radius_A=perturb_radius,
-        max_random_displacement_A=float(amplitude),
-        perturbed_atom_indices=perturbed_indices,
-        migration_target_family=target_family,
-        migration_target_points_A=_round_target_points(target_points),
-        distance_filter_passed=passed,
-        distance_filter_reason=json.dumps(reason) if reason else "",
-        path_index=path_index,
-        path_fraction=float(path_fraction),
-        image_index=image_index,
-        migration_source_indices=list(source_indices),
-        migration_vacancy_indices=list(vacancy_indices),
-        saddle_sign=saddle_sign,
+        **_file_fields(poscar_name, extxyz_name),
+        **_perturbation_fields(perturb_radius, amplitude, perturbed_indices),
+        **_filter_fields(passed, reason),
+        **_migration_fields(path_index, image_index, path_fraction, source_indices,
+                            vacancy_indices, target_family, target_points, saddle_sign,
+                            symmetry_multiplicity, path_t_max),
     )

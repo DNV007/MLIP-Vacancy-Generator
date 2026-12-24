@@ -20,7 +20,7 @@ cluster (`tests/pipeline_simulation.py`), not yet run on a real job.
 - Rattling column: applied_rattling is meant as a standard deviation, the generator uses
   a maximum displacement. Change the column or what it stores. Stored empty until then
 - rattling_seed: format for the seeded/mlip modes (they don't use a list of numbers).
-  Migration runs fill it once the generator writes sampling_seed (numerical_core.md, 9)
+  Migration runs fill it since 2026-12-23 (numerical_core.md, 9)
 - Train/validation/test split: split stays empty for now, needs a rule later (see 1.4 in
   `next_steps.txt` and point 13 below)
 - Schema version (`PRAGMA user_version`) like vasp_pipeline; at the latest at the merge
@@ -34,10 +34,21 @@ cluster (`tests/pipeline_simulation.py`), not yet run on a real job.
   database; rerun collect with --db-path
 - `dft_extraction` (pymatgen, CSV/JSON) does the same job as `collect_result` now. Keep
   it, or remove it?
+  The folder walk (structure subfolders with a `.json` sidecar) is duplicated in
+  `dft_extraction/runner.py` and `ml_database/register.py`; merge it into one helper
+  if `dft_extraction` stays, drop it with the module otherwise.
 - For the merge: `phd_database` has the old ML tables. Our standalone changes go into
   its `init.sql`, with a new schema version and `upgrade_database.py`. The copied files
   (header "Copied from vasp_pipeline") are then replaced by imports
-- Main schema at the merge: the two new columns `slurm_job_id`, `submitted_at` (2026-12-22)
+- Main schema at the merge: the new columns `slurm_job_id`, `submitted_at` (2026-12-22),
+  `sampling_seed` (2026-12-23) and `symmetry_multiplicity` (2026-12-24)
+- `symmetry_multiplicity` (2026-12-24, generator option `symmetry_reduction`): filled
+  from the `.json` file, NULL without the option and for base structures (hop class size
+  x size of the t-orbit). Databases without the column are outdated. `path_t_max` is not
+  a column (`path_fraction` holds the actual t). The note on a base that is also the
+  start image of the paths goes into the existing `notes` column. Not used yet;
+  how training weights by it is open. It excludes the vacancy-combination orbit
+  (numerical_core.md, 17)
 - To report upstream to vasp_pipeline (found while copying, 2026-12-22): `_int` /
   `_expand_array` raise OverflowError for "inf" or "1e400"; the TITEL regex misses labels
   like `H1.25` (VRHFIN covers it); duplicate INCAR tags are not detected (the parser

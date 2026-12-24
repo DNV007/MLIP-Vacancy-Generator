@@ -59,8 +59,10 @@ from .vasp_files import (
 )
 
 # The values a single point needs (vasp_pipeline/single_point/prepare_calc.py). There
-# they are patched into the INCAR; here a different value is an error. ISTART and
-# ICHARG are covered by the fresh-start rule.
+# they are patched into the INCAR; here a different value is an error. Only NSW and
+# IBRION are read from this dict (_check_single_point); ISTART and ICHARG are listed
+# for completeness but checked by the fresh-start rule (_check_fresh_start), which
+# also accepts ICHARG = 0.
 SINGLE_POINT_TAGS: dict[str, int] = {"ISTART": 0, "ICHARG": 2, "IBRION": -1, "NSW": 0}
 
 # Tags read here: must parse as numbers.
@@ -299,6 +301,14 @@ def _magmom_problem(tags: dict[str, str], per_atom: int, n_atoms: int,
     return what
 
 
+def _species_totals(blocks: Sequence[tuple[str, int]]) -> dict[str, int]:
+    """Atoms per species over all its blocks, in order of first appearance."""
+    totals: dict[str, int] = {}
+    for symbol, n in blocks:
+        totals[symbol] = totals.get(symbol, 0) + n
+    return totals
+
+
 def _magmom_detail(blocks: Sequence[tuple[str, int]], recipe: Mapping[str, int],
                    per_atom: int) -> str:
     """' (Mg 7, Sc 16, Se 32), e.g. 7*<Mg> 16*<Sc> 32*<Se>' for the vacancy cells."""
@@ -316,9 +326,7 @@ def _magmom_detail(blocks: Sequence[tuple[str, int]], recipe: Mapping[str, int],
         example = " ".join(f"{n}*<{s}>" for s, n in counts)
         return f" ({listed}), e.g. {example}"
     # A removed species has several blocks: the block counts differ between structures.
-    totals: dict[str, int] = {}
-    for symbol, n in blocks:
-        totals[symbol] = totals.get(symbol, 0) + n
+    totals = _species_totals(blocks)
     listed = ", ".join(f"{s} {n - recipe.get(s, 0)}" for s, n in totals.items()
                        if n - recipe.get(s, 0) > 0)
     return (f" ({listed} in total; the removed atoms come from different species "
@@ -349,7 +357,7 @@ def check_dft_inputs(inputs: SinglePointInputs, structure: Structure,
     _check_ldau(tags, bad_tags, len(elements) if elements is not None else len(blocks),
                 errors)
 
-    totals = {symbol: sum(n for s, n in blocks if s == symbol) for symbol, _ in blocks}
+    totals = _species_totals(blocks)
     emptied = [s for s, n in recipe.items() if n and n >= totals.get(s, 0)]
     if emptied:
         errors.append(f"The defect recipe removes every {', '.join(emptied)} atom, so the "

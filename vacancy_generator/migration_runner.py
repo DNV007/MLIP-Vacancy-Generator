@@ -20,19 +20,14 @@ from pymatgen.core import Structure
 from .config import MigrationRunConfig
 from .dft_input_check import DftInputError, check_dft_inputs, check_written_structures
 from .file_input_package import load_single_point_inputs
-from .io import (
-    ensure_directory,
-    save_json,
-    save_metadata_csv,
-    write_poscar,
-)
+from .io import BASE_STRUCTURE_FILE, ensure_directory, write_poscar
 from .main import _write_migration_paths
 from .recipe import (
     defect_class_label,
     generate_raw_removal_combinations,
     parse_removal_recipe,
 )
-from .reporting import build_dataset_report, describe_output_summary
+from .reporting import describe_output_summary, write_run_outputs
 from .single_point_inputs import INCAR_NAME, KPOINTS_NAME, POTCAR_NAME
 from .structure_utils import (
     get_species_counts,
@@ -42,13 +37,9 @@ from .structure_utils import (
     propose_supercell_scaling,
 )
 from .symmetry import (
-    build_parent_symmetry_maps,
+    build_parent_symmetry,
     keep_only_unique_combinations_by_hash,
 )
-
-# The defect-free working cell (the supercell if one was built). Written into the
-# output directory itself, not a subfolder, so it is never taken for a structure.
-BASE_STRUCTURE_FILE = "base_structure.vasp"
 
 # Files staging writes into the output directory (single_point_inputs.SinglePointInputs).
 _STAGED_FILES = (INCAR_NAME, POTCAR_NAME, KPOINTS_NAME)
@@ -101,49 +92,23 @@ def run_migration_from_config(config_path: str) -> None:
         # A taken set name aborts the run before anything is written.
         check_set_name_available(database.db_path, database.set_name)
 
-    poscar_file = run_config.poscar_file
-    symprec = run_config.symprec
-    match_tol = run_config.match_tol
-    use_supercell = run_config.use_supercell
-    min_length = run_config.min_length
-    max_atoms = run_config.max_atoms
-    recipe_text = run_config.recipe_text
-    target_family_mode = run_config.target_family_mode
-    hop_cutoff = run_config.hop_cutoff
-    max_candidates = run_config.max_candidates
-    max_assignments = run_config.max_assignments
-    path_images = run_config.path_images
-    saddle_shift = run_config.saddle_shift
-    both_saddle_sides = run_config.both_saddle_sides
-    seeds_per_image = run_config.seeds_per_image
-    rattle_all = run_config.rattle_all
-    perturb_radius = run_config.perturb_radius
-    min_rattle = run_config.min_rattle
-    max_rattle = run_config.max_rattle
-    distance_scale = run_config.distance_scale
-    distance_floor = run_config.distance_floor
-    sampling_seed = run_config.sampling_seed
-    write_base_structures = run_config.write_base_structures
-    write_extxyz = run_config.write_extxyz
-    output_dir_raw = run_config.output_dir_raw
-
     # -- Load structure ------------------------------------------------------
-    print(f"\nReading structure from: {poscar_file}")
+    print(f"\nReading structure from: {run_config.poscar_file}")
     try:
-        parent_structure = Structure.from_file(poscar_file)
+        parent_structure = Structure.from_file(run_config.poscar_file)
     except Exception as exc:
         raise RuntimeError(
-            f"Could not read structure from '{poscar_file}': {exc}"
+            f"Could not read structure from '{run_config.poscar_file}': {exc}"
         ) from exc
     print_species_counts(parent_structure)
 
     # -- Supercell -----------------------------------------------------------
     scaling: Tuple[int, int, int]
-    if use_supercell:
+    if run_config.use_supercell:
         scaling = propose_supercell_scaling(
             parent_structure,
-            min_lattice_length=min_length,
-            max_atoms=max_atoms,
+            min_lattice_length=run_config.min_length,
+            max_atoms=run_config.max_atoms,
         )
         working_structure = parent_structure.copy()
         working_structure.make_supercell(scaling)
@@ -155,12 +120,12 @@ def run_migration_from_config(config_path: str) -> None:
         working_structure = parent_structure
         scaling = (1, 1, 1)
 
-    print_space_group_info(working_structure, symprec)
-    print_equivalent_site_groups(working_structure, symprec)
+    print_space_group_info(working_structure, run_config.symprec)
+    print_equivalent_site_groups(working_structure, run_config.symprec)
 
     # -- Defect recipe -------------------------------------------------------
     available = get_species_counts(working_structure)
-    recipe = parse_removal_recipe(recipe_text, available)
+    recipe = parse_removal_recipe(run_config.recipe_text, available)
     class_label = defect_class_label(recipe)
     print(f"\nDefect recipe: {recipe}  |  Class label: {class_label}")
 
@@ -172,7 +137,9 @@ def run_migration_from_config(config_path: str) -> None:
 
     # -- Symmetry and unique combos ------------------------------------------
     print("Building symmetry maps …")
-    symmetry_maps = build_parent_symmetry_maps(working_structure, symprec, match_tol)
+    parent_symmetry = build_parent_symmetry(
+        working_structure, run_config.symprec, run_config.match_tol)
+    symmetry_maps = list(parent_symmetry.maps)
 
     raw_combos = generate_raw_removal_combinations(working_structure, recipe)
     unique_combos, combo_to_hash, combo_to_canonical = (
@@ -190,8 +157,8 @@ def run_migration_from_config(config_path: str) -> None:
     )
 
     # -- Output directory ----------------------------------------------------
-    base_name = os.path.splitext(os.path.basename(poscar_file))[0]
-    output_dir = output_dir_raw or f"{base_name}_{class_label}_migration_dataset"
+    base_name = os.path.splitext(os.path.basename(run_config.poscar_file))[0]
+    output_dir = run_config.output_dir_raw or f"{base_name}_{class_label}_migration_dataset"
     if single_point_inputs is not None or database is not None:
         check_output_dir_unused(output_dir)
     if database is not None:
@@ -205,35 +172,44 @@ def run_migration_from_config(config_path: str) -> None:
     # -- Summary skeleton ----------------------------------------------------
     summary: dict = {
         "config_file": os.path.abspath(config_path),
-        "input_file": poscar_file,
-        "poscar_file_abs": os.path.abspath(poscar_file),
+        "input_file": run_config.poscar_file,
+        "poscar_file_abs": os.path.abspath(run_config.poscar_file),
         "dft_input_dir": (
             os.path.abspath(run_config.dft_setup.input_dir)
             if run_config.dft_setup is not None else None
         ),
         "supercell_scaling": list(scaling),
-        "symprec": symprec,
-        "site_match_tolerance": match_tol,
+        "symprec": run_config.symprec,
+        "site_match_tolerance": run_config.match_tol,
         "defect_recipe": recipe,
         "defect_class": class_label,
         "mode": "migration",
+        "sampling_seed": run_config.sampling_seed,
         "raw_combinations": len(raw_combos),
         "unique_combinations": len(unique_combos),
         "base_structures_written": 0,
-        "migration_hop_cutoff_A": hop_cutoff,
-        "migration_max_candidates_per_vacancy": max_candidates,
-        "migration_max_assignments_per_combo": max_assignments,
-        "migration_path_images": path_images,
-        "migration_saddle_shift_A": saddle_shift,
-        "migration_write_both_sides": both_saddle_sides,
-        "migration_target_family_mode": target_family_mode,
-        "migration_seeds_per_image": seeds_per_image,
-        "migration_rattle_all": rattle_all,
+        "migration_hop_cutoff_A": run_config.hop_cutoff,
+        "migration_max_candidates_per_vacancy": run_config.max_candidates,
+        "migration_max_assignments_per_combo": run_config.max_assignments,
+        "migration_path_images": run_config.path_images,
+        "migration_saddle_shift_A": run_config.saddle_shift,
+        "migration_write_both_sides": run_config.both_saddle_sides,
+        "migration_target_family_mode": run_config.target_family_mode,
+        "migration_seeds_per_image": run_config.seeds_per_image,
+        "migration_rattle_all": run_config.rattle_all,
+        "perturb_radius_A": run_config.perturb_radius,
+        "min_rattle_A": run_config.min_rattle,
+        "max_rattle_A": run_config.max_rattle,
+        "distance_filter_scale": run_config.distance_scale,
+        "distance_filter_floor_A": run_config.distance_floor,
         "migration_assignments_enumerated": 0,
         "migration_path_images_written": 0,
         "migration_path_families_written": 0,
         "migration_seed_structures_written": 0,
         "migration_seed_structures_rejected": 0,
+        "migration_hop_cutoff_fallbacks": 0,
+        "migration_combos_without_paths": 0,
+        # the symmetry_reduction keys are added by _write_migration_paths
     }
 
     # -- Run migration pipeline ----------------------------------------------
@@ -242,30 +218,32 @@ def run_migration_from_config(config_path: str) -> None:
         base_combos=unique_combos,
         working_structure=working_structure,
         combo_to_hash=combo_to_hash,
-        raw_combo_to_hash={},
         combo_to_canonical=combo_to_canonical,
         class_label=class_label,
         base_name=base_name,
         output_dir=output_dir,
         scaling=scaling,
-        write_base_structures=write_base_structures,
-        write_extxyz=write_extxyz,
-        path_images=path_images,
-        saddle_shift=saddle_shift,
-        write_both_saddle_sides=both_saddle_sides,
-        target_family_mode=target_family_mode,
-        hop_cutoff=hop_cutoff,
-        max_candidates_per_vacancy=max_candidates,
-        max_assignments_per_combo=max_assignments,
-        seeds_per_image=seeds_per_image,
-        perturb_radius=perturb_radius,
-        min_rattle=min_rattle,
-        max_rattle=max_rattle,
-        distance_scale=distance_scale,
-        distance_floor=distance_floor,
-        sampling_seed=sampling_seed,
+        write_base_structures=run_config.write_base_structures,
+        write_extxyz=run_config.write_extxyz,
+        path_images=run_config.path_images,
+        saddle_shift=run_config.saddle_shift,
+        write_both_saddle_sides=run_config.both_saddle_sides,
+        target_family_mode=run_config.target_family_mode,
+        hop_cutoff=run_config.hop_cutoff,
+        max_candidates_per_vacancy=run_config.max_candidates,
+        max_assignments_per_combo=run_config.max_assignments,
+        seeds_per_image=run_config.seeds_per_image,
+        perturb_radius=run_config.perturb_radius,
+        min_rattle=run_config.min_rattle,
+        max_rattle=run_config.max_rattle,
+        distance_scale=run_config.distance_scale,
+        distance_floor=run_config.distance_floor,
+        sampling_seed=run_config.sampling_seed,
         summary=summary,
-        rattle_all=rattle_all,
+        rattle_all=run_config.rattle_all,
+        symmetry_reduction=run_config.symmetry_reduction,
+        parent_symmetry=parent_symmetry,
+        symmetry_tolerance_a=run_config.symmetry_tolerance_a,
     )
 
     # -- Stage shared single-point inputs --------------------------------------
@@ -281,22 +259,12 @@ def run_migration_from_config(config_path: str) -> None:
         summary["dft_setup_staged"] = False
 
     # -- Save outputs --------------------------------------------------------
-    metadata_csv_path = os.path.join(output_dir, "metadata.csv")
-    metadata_json_path = os.path.join(output_dir, "metadata.json")
-    summary_json_path = os.path.join(output_dir, "summary.json")
-    report_json_path = os.path.join(output_dir, "report.json")
-
-    save_metadata_csv(metadata_records, metadata_csv_path)
-    save_json(metadata_records, metadata_json_path)
-    save_json(summary, summary_json_path)
-
-    report = build_dataset_report(metadata_records, summary)
-    save_json(report, report_json_path)
+    paths = write_run_outputs(metadata_records, summary, output_dir)
 
     describe_output_summary(metadata_records)
-    print(f"\nMetadata  : {metadata_csv_path}")
-    print(f"Summary   : {summary_json_path}")
-    print(f"Report    : {report_json_path}")
+    print(f"\nMetadata  : {paths['metadata.csv']}")
+    print(f"Summary   : {paths['summary.json']}")
+    print(f"Report    : {paths['report.json']}")
 
     # -- Enter the run into the ML database (last, so it sees the finished tree) --
     if database is not None:

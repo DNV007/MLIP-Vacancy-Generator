@@ -160,7 +160,4 @@ def minimum_image_cartesian_distance(lattice_matrix: np.ndarray,
                                      frac_a: Sequence[float],
                                      frac_b: Sequence[float]) -> float:
     """Return the shortest Cartesian distance between two fractional points."""
-    diff = np.array(frac_a, dtype=float) - np.array(frac_b, dtype=float)
-    diff -= np.round(diff)
-    cart = diff @ lattice_matrix
-    return float(np.linalg.norm(cart))
+    return float(np.linalg.norm(minimum_image_cartesian_vector(lattice_matrix, frac_a, frac_b)))

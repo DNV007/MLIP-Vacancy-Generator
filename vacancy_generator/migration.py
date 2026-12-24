@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 from pymatgen.core import Structure
 
 from .structure_ops import parent_indices_to_defect_indices
 from .structure_utils import minimum_image_cartesian_vector
+
+# When no same-species atom lies within hop_cutoff, the candidates are the
+# nearest shell only: atoms at most this far (Å) beyond the nearest distance.
+FALLBACK_SHELL_TOLERANCE_A = 0.01
+
+# Upper bound of an uncapped enumeration (max_assignments=None, used by the symmetry
+# reduction): max_candidates ** n_vacancies grows fast with the number of vacancies.
+MAX_ENUMERATED_ASSIGNMENTS = 10_000
 
 
 # ---------------------------------------------------------------------------
@@ -31,14 +39,10 @@ def _safe_unit_vector(vector: np.ndarray,
     return fb / fb_norm
 
 
-def estimate_local_shell_normal(structure: Structure,
-                                site_index: int,
-                                neighbor_count: int = 6) -> Optional[np.ndarray]:
-    """Estimate a local normal direction from the nearest neighbors of a site.
-
-    Returns the least-variance principal component of the nearest-neighbor
-    displacement cloud (i.e. the axis perpendicular to the local shell plane).
-    """
+def _sorted_neighbor_vectors(structure: Structure,
+                             site_index: int) -> List[Tuple[float, np.ndarray]]:
+    """(distance, minimum-image vector from the site) of every other site that is not
+    on top of it, sorted by distance (stable: equal distances keep the site order)."""
     site = structure[site_index]
     lattice_matrix = np.array(structure.lattice.matrix)
     vecs: List[Tuple[float, np.ndarray]] = []
@@ -49,9 +53,21 @@ def estimate_local_shell_normal(structure: Structure,
         dist = float(np.linalg.norm(vec))
         if dist > 1e-8:
             vecs.append((dist, vec))
+    vecs.sort(key=lambda item: item[0])
+    return vecs
+
+
+def estimate_local_shell_normal(structure: Structure,
+                                site_index: int,
+                                neighbor_count: int = 6) -> Optional[np.ndarray]:
+    """Estimate a local normal direction from the nearest neighbors of a site.
+
+    Returns the least-variance principal component of the nearest-neighbor
+    displacement cloud (i.e. the axis perpendicular to the local shell plane).
+    """
+    vecs = _sorted_neighbor_vectors(structure, site_index)
     if len(vecs) < 3:
         return None
-    vecs.sort(key=lambda item: item[0])
     cloud = np.array([v for _, v in vecs[:neighbor_count]], dtype=float)
     cloud -= np.mean(cloud, axis=0)
     cov = cloud.T @ cloud
@@ -59,30 +75,21 @@ def estimate_local_shell_normal(structure: Structure,
         eigvals, eigvecs = np.linalg.eigh(cov)
     except np.linalg.LinAlgError:
         return None
-    normal = eigvecs[:, int(np.argmin(eigvals))]
-    norm = np.linalg.norm(normal)
-    if norm < 1e-12:
-        return None
-    return normal / norm
+    return _safe_unit_vector(eigvecs[:, int(np.argmin(eigvals))])
 
 
 def choose_perpendicular_unit(vector: np.ndarray,
                               preferred_normal: Optional[np.ndarray] = None) -> np.ndarray:
     """Choose a deterministic unit vector perpendicular to ``vector``."""
-    norm = np.linalg.norm(vector)
-    if norm < 1e-12:
+    unit = _safe_unit_vector(vector)
+    if unit is None:
         return np.array([1.0, 0.0, 0.0])
-
-    unit = vector / norm
     if preferred_normal is not None:
-        normal = np.array(preferred_normal, dtype=float)
-        n_norm = np.linalg.norm(normal)
-        if n_norm >= 1e-12:
-            normal = normal / n_norm
-            perp = np.cross(unit, normal)
-            perp_norm = np.linalg.norm(perp)
-            if perp_norm >= 1e-12:
-                return perp / perp_norm
+        normal = _safe_unit_vector(preferred_normal)
+        if normal is not None:
+            perp = _safe_unit_vector(np.cross(unit, normal))
+            if perp is not None:
+                return perp
 
     refs = np.eye(3)
     best = None
@@ -116,55 +123,34 @@ def estimate_interstitial_target_point(
     source_site = structure[source_index]
     lattice_matrix = np.array(structure.lattice.matrix)
 
-    vecs: List[Tuple[float, np.ndarray]] = []
-    for j, other in enumerate(structure):
-        if j == vacancy_index:
-            continue
-        vec = minimum_image_cartesian_vector(
-            lattice_matrix,
-            vacancy_site.frac_coords,
-            other.frac_coords,
-        )
-        dist = float(np.linalg.norm(vec))
-        if dist > 1e-8:
-            vecs.append((dist, vec))
+    vecs = _sorted_neighbor_vectors(structure, vacancy_index)
     if not vecs:
         return None
-
-    vecs.sort(key=lambda item: item[0])
     nearest_distance = vecs[0][0]
-    local_vectors = [vec for _, vec in vecs[: max(4, min(6, len(vecs)))]]
+    local_vectors = [vec for _, vec in vecs[:6]]
 
     if target_family == "tetrahedral":
         centroid = -np.sum([v / max(np.linalg.norm(v), 1e-12) for v in local_vectors[:4]], axis=0)
         direction = _safe_unit_vector(centroid)
         if direction is None:
             direction = estimate_local_shell_normal(structure, vacancy_index)
-        if direction is None:
-            direction = _safe_unit_vector(
-                minimum_image_cartesian_vector(
-                    lattice_matrix,
-                    source_site.frac_coords,
-                    vacancy_site.frac_coords,
-                )
-            )
         scale = 0.30 * nearest_distance
     elif target_family == "octahedral":
         direction = estimate_local_shell_normal(structure, vacancy_index, neighbor_count=6)
         if direction is None:
             direction = _safe_unit_vector(np.sum(local_vectors[:6], axis=0))
-        if direction is None:
-            direction = _safe_unit_vector(
-                minimum_image_cartesian_vector(
-                    lattice_matrix,
-                    source_site.frac_coords,
-                    vacancy_site.frac_coords,
-                )
-            )
         scale = 0.42 * nearest_distance
     else:
         return None
 
+    if direction is None:    # last resort: along the hop
+        direction = _safe_unit_vector(
+            minimum_image_cartesian_vector(
+                lattice_matrix,
+                source_site.frac_coords,
+                vacancy_site.frac_coords,
+            )
+        )
     if direction is None:
         return None
     return vacancy_site.coords + scale * direction
@@ -190,14 +176,33 @@ def find_migration_candidates(
     forbidden_indices: Tuple[int, ...],
     max_candidates: int,
     cutoff: float,
+    *,
+    fallbacks: Optional[List[Tuple[int, float]]] = None,
 ) -> List[int]:
-    """Return same-species source-site candidates that can hop into a vacancy."""
+    """Return same-species source-site candidates that can hop into a vacancy.
+
+    Every same-species site (other than the vacancy itself and
+    ``forbidden_indices``) within ``cutoff`` of the vacancy is a candidate.
+    If none lies within ``cutoff``, only the nearest same-species shell is
+    used: the sites whose distance is at most ``d_min +
+    FALLBACK_SHELL_TOLERANCE_A``, where ``d_min`` is the smallest distance.
+    Farther shells are never added, since they are not elementary hops.
+
+    The candidates are sorted by (distance, index) and cut at
+    ``max_candidates``.
+
+    Args:
+        fallbacks: Optional list the caller collects fallbacks in. When the
+            nearest-shell fallback triggers, ``(vacancy_index, d_min)`` is
+            appended to it, so the caller can warn that ``cutoff`` caught no
+            atom.
+    """
     vacancy_site = parent_structure[vacancy_index]
     vacancy_symbol = vacancy_site.specie.symbol
     forbidden = set(forbidden_indices)
     lattice_matrix = np.array(parent_structure.lattice.matrix)
 
-    candidates: List[Tuple[float, int]] = []
+    distances: List[Tuple[float, int]] = []
     for source_index, site in enumerate(parent_structure):
         if source_index == vacancy_index or source_index in forbidden:
             continue
@@ -210,23 +215,20 @@ def find_migration_candidates(
                 vacancy_site.frac_coords,
             )
         ))
-        if distance <= cutoff:
-            candidates.append((distance, source_index))
+        distances.append((distance, source_index))
 
+    if not distances:
+        return []
+
+    candidates = [item for item in distances if item[0] <= cutoff]
     if not candidates:
-        for source_index, site in enumerate(parent_structure):
-            if source_index == vacancy_index or source_index in forbidden:
-                continue
-            if site.specie.symbol != vacancy_symbol:
-                continue
-            distance = float(np.linalg.norm(
-                minimum_image_cartesian_vector(
-                    lattice_matrix,
-                    site.frac_coords,
-                    vacancy_site.frac_coords,
-                )
-            ))
-            candidates.append((distance, source_index))
+        d_min = min(d for d, _ in distances)
+        candidates = [
+            item for item in distances
+            if item[0] <= d_min + FALLBACK_SHELL_TOLERANCE_A
+        ]
+        if fallbacks is not None:
+            fallbacks.append((vacancy_index, d_min))
 
     candidates.sort(key=lambda item: (item[0], item[1]))
     return [idx for _, idx in candidates[:max_candidates]]
@@ -237,9 +239,20 @@ def enumerate_migration_assignments(
     vacancy_indices: Tuple[int, ...],
     max_candidates_per_vacancy: int,
     cutoff: float,
-    max_assignments: int,
+    max_assignments: Optional[int],
+    *,
+    fallbacks: Optional[List[Tuple[int, float]]] = None,
 ) -> List[Tuple[int, ...]]:
-    """Enumerate injective source->vacancy assignments for a vacancy combo."""
+    """Enumerate injective source->vacancy assignments for a vacancy combo.
+
+    ``max_assignments`` caps the list; the capped list is the start of the
+    uncapped one (same order). ``None`` enumerates all assignments, but raises
+    ``ValueError`` once there are more than ``MAX_ENUMERATED_ASSIGNMENTS``.
+
+    ``fallbacks`` is passed to :func:`find_migration_candidates` for every
+    vacancy: each vacancy whose ``cutoff`` caught no same-species atom adds
+    one ``(vacancy_index, nearest_distance)`` entry.
+    """
     vacancy_indices = tuple(sorted(vacancy_indices))
     candidate_lists = [
         find_migration_candidates(
@@ -248,6 +261,7 @@ def enumerate_migration_assignments(
             forbidden_indices=vacancy_indices,
             max_candidates=max_candidates_per_vacancy,
             cutoff=cutoff,
+            fallbacks=fallbacks,
         )
         for v_idx in vacancy_indices
     ]
@@ -258,9 +272,16 @@ def enumerate_migration_assignments(
     assignments: List[Tuple[int, ...]] = []
 
     def backtrack(depth: int, used_sources: set, current: List[int]) -> None:
-        if len(assignments) >= max_assignments:
+        if max_assignments is not None and len(assignments) >= max_assignments:
             return
         if depth == len(vacancy_order):
+            if max_assignments is None and len(assignments) >= MAX_ENUMERATED_ASSIGNMENTS:
+                raise ValueError(
+                    f"More than {MAX_ENUMERATED_ASSIGNMENTS} source->vacancy assignments "
+                    f"for the vacancy combination {vacancy_indices}: lower max_candidates "
+                    "or hop_cutoff, or switch symmetry_reduction off (it enumerates all "
+                    "assignments before max_assignments is applied)."
+                )
             full = [0] * len(vacancy_indices)
             for order_pos, source_idx in zip(vacancy_order, current):
                 full[order_pos] = source_idx
@@ -312,7 +333,15 @@ def build_migration_image(
         shell_normal = estimate_local_shell_normal(parent_structure, vacancy_index)
         side = choose_perpendicular_unit(delta, preferred_normal=shell_normal)
 
-        if target_family == "direct":
+        target_cart = None
+        if target_family != "direct":
+            target_cart = estimate_interstitial_target_point(
+                parent_structure,
+                vacancy_index=vacancy_index,
+                source_index=source_index,
+                target_family=target_family,
+            )
+        if target_cart is None:      # direct hop, or no pocket point: line + bump
             path = image_fraction * delta
             if saddle_shift > 0.0:
                 path = path + (
@@ -320,28 +349,14 @@ def build_migration_image(
                 )
             new_cart = start_cart + path
         else:
-            target_cart = estimate_interstitial_target_point(
-                parent_structure,
-                vacancy_index=vacancy_index,
-                source_index=source_index,
-                target_family=target_family,
+            target_cart = target_cart + saddle_sign * saddle_shift * side
+            control_cart = 2.0 * target_cart - 0.5 * (start_cart + end_cart)
+            t = float(image_fraction)
+            new_cart = (
+                (1.0 - t) ** 2 * start_cart
+                + 2.0 * (1.0 - t) * t * control_cart
+                + t**2 * end_cart
             )
-            if target_cart is None:
-                path = image_fraction * delta
-                if saddle_shift > 0.0:
-                    path = path + (
-                        4.0 * image_fraction * (1.0 - image_fraction) * saddle_sign * saddle_shift * side
-                    )
-                new_cart = start_cart + path
-            else:
-                target_cart = target_cart + saddle_sign * saddle_shift * side
-                control_cart = 2.0 * target_cart - 0.5 * (start_cart + end_cart)
-                t = float(image_fraction)
-                new_cart = (
-                    (1.0 - t) ** 2 * start_cart
-                    + 2.0 * (1.0 - t) * t * control_cart
-                    + t**2 * end_cart
-                )
         new_structure.replace(
             defect_index,
             new_structure[defect_index].specie,

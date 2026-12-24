@@ -39,8 +39,7 @@ def ask_float(prompt: str, default: float) -> float:
 
 
 def ask_int(prompt: str, default: Optional[int] = None,
-            min_value: Optional[int] = None,
-            max_value: Optional[int] = None) -> int:
+            min_value: Optional[int] = None) -> int:
     suffix = f" [{default}]" if default is not None else ""
     while True:
         raw = input(f"{prompt}{suffix}: ").strip()
@@ -55,9 +54,6 @@ def ask_int(prompt: str, default: Optional[int] = None,
 
         if min_value is not None and value < min_value:
             print(f"Please enter a value >= {min_value}.")
-            continue
-        if max_value is not None and value > max_value:
-            print(f"Please enter a value <= {max_value}.")
             continue
         return value
 

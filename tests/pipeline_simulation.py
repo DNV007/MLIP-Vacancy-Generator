@@ -28,12 +28,13 @@ Run from the repository root:
     PYTHONDONTWRITEBYTECODE=1 ~/.conda/envs/ASE/bin/python tests/pipeline_simulation.py [--keep]
 
 Options: --keep (keep the temp dir), --workers N (jobs run in parallel per tick,
-default 4), --full (the example's seeds_per_image = 8: 349 structures, ~16 min),
---seeds-per-image / --path-images (explicit overrides).
+default 4), --full (symmetry_reduction = false: every path and image, 289 structures,
+~5 min), --seeds-per-image / --path-images (explicit overrides).
 
-By default seeds_per_image = 1 (79 structures, ~3.5 min); path_images = 8 and all
-other generation keys stay as in the example. Runtime is the reason: every job's
-collect_result imports pymatgen (~6 s CPU), so 349 jobs alone take ~10 min here.
+By default all generation keys stay as in the example, including symmetry_reduction =
+true (63 structures, ~4.5 min). Runtime is dominated by the submission rounds (fake
+scheduler ticks, and every job's collect_result imports pymatgen, ~6 s CPU): ~251 of
+~271 s by default (measured 2026-12-24 on a busy machine), ~4.5 of ~4.6 min with --full.
 
 Exit code 0 when every check passed, 1 otherwise (the temp dir is then kept).
 No pytest; nothing in the repository is modified (example_files/ and input_files/
@@ -858,6 +859,8 @@ def make_inp(root: Path, args: Any, *, input_dir: str, output_dir: str,
         lines = set_key(lines, "migration", "path_images", str(args.path_images))
     if args.seeds_per_image is not None:
         lines = set_key(lines, "migration", "seeds_per_image", str(args.seeds_per_image))
+    if args.full:
+        lines = set_key(lines, "migration", "symmetry_reduction", "false")
     for key, value in (("enabled", "true"), ("db_path", "./ml_training.db"),
                        ("set_name", set_name), ("author", "pipeline_simulation"),
                        ("description", "tests/pipeline_simulation.py on a fake cluster")):
@@ -1073,6 +1076,18 @@ class Sim:
         dirs = {Path(r["calculation_dir"]).name for r in rows}
         check(dirs == {d.name for d in folders}, "calculation_dir of the rows != the folders")
         check(all(Path(r["calculation_dir"]).is_absolute() for r in rows), "relative calculation_dir")
+        reduced = json.loads((self.out / "summary.json").read_text())["migration_symmetry_reduction"]
+        on_path = [r for r in rows if r["path_family"] is not None]
+        check(all(r["symmetry_multiplicity"] is None for r in rows if r["path_family"] is None),
+              "a base structure row has a symmetry_multiplicity")
+        if reduced:
+            check(on_path and all((r["symmetry_multiplicity"] or 0) >= 1 for r in on_path),
+                  "symmetry_reduction is on, but a path row has no symmetry_multiplicity >= 1")
+        else:
+            check(all(r["symmetry_multiplicity"] is None for r in on_path),
+                  "symmetry_reduction is off, but a path row has a symmetry_multiplicity")
+        ok(f"symmetry_reduction = {str(reduced).lower()}: symmetry_multiplicity "
+           f"{'filled in every path row' if reduced else 'NULL'}, NULL for the base structure")
         indices = [r["config_index"] for r in rows]
         check(len(set(indices)) == len(indices), "duplicate config_index")
         self.order = [Path(r["calculation_dir"]).name for r in rows]
@@ -1180,10 +1195,9 @@ class Sim:
               "dry run changed the database")
         check(not any((self.out / f / "single_point.job").exists() for f in self.order),
               "dry run wrote a job script")
+        # submit's summary always prints every count line (submit.Summary.format)
         would = summary_value(r["summary"], "would be submitted")
-        check(would in (None, n), f"dry run: 'would be submitted' {would}, expected {n}")
-        if would is None:
-            REPORT.note("dry-run summary has no 'would be submitted' line")
+        check(would == n, f"dry run: 'would be submitted' {would}, expected {n}")
         ok(f"dry run: no SLURM call, database and folders unchanged, would submit {would}")
 
         # R2: --max-jobs 1 on the fresh set — exactly one job
@@ -1259,10 +1273,10 @@ class Sim:
         check(lost["status"] == "completed" and lost["free_energy_eV"] is not None,
               f"the node-lost row was not collected by submit ({lost['status']})")
         collected = summary_value(r["summary"], "collected now")
-        check(collected in (None, 1), f"'collected now' {collected}, expected 1")
+        check(collected == 1, f"'collected now' {collected}, expected 1")
         check(rows[self.fail_unconverged[0]]["status"] == "failed", "failed row was touched")
         failed_count = summary_value(r["summary"], "failed")
-        check(failed_count in (None, 1), f"summary failed {failed_count}, expected 1")
+        check(failed_count == 1, f"summary failed {failed_count}, expected 1")
         self.check_queue_consistency("after round 4")
         ok(f"ended job with finished OUTCAR collected by submit; failed row left; "
            f"{n - limit} submitted")
@@ -1302,7 +1316,8 @@ class Sim:
                   f"{name}: old result not cleared at the resubmission")
             check(row["submitted_at"] > before[name]["submitted_at"], f"{name}: submitted_at not renewed")
         reruns = re.search(r"(\d+) of them reruns", r["proc"].stdout)
-        check(reruns is None or int(reruns.group(1)) == 2, "summary does not say 2 reruns")
+        check(reruns is not None and int(reruns.group(1)) == 2,
+              "summary does not say 2 reruns")
         self.check_queue_consistency("after --rerun-failed")
         ok("--rerun-failed: 2 resubmitted with new job ids, old results cleared, submitted_at renewed")
 
@@ -1312,7 +1327,7 @@ class Sim:
         counts = status_counts(r["rows"])
         check(counts == {"completed": n}, f"final statuses {counts}")
         completed = summary_value(r["summary"], "completed")
-        check(completed in (None, n), f"summary completed {completed}, expected {n}")
+        check(completed == n, f"summary completed {completed}, expected {n}")
         self.check_queue_consistency("final")
 
         # No folder submitted twice (only the two reruns have a second job)
@@ -1454,8 +1469,8 @@ def print_report(sim: Sim, total: float) -> None:
           + ", ".join(f"{k} {v / 1e6:.1f} MB" for k, v in big.items()))
     print(f"  outputs per single point ~{per_point / 1e6:.0f} MB (LORBIT = {ex['incar'].get('LORBIT')}, "
           f"NEDOS = {ex['incar'].get('NEDOS')}): x {c.get('structures')} structures of this run "
-          f"= ~{per_point * (c.get('structures') or 0) / 1e9:.1f} GB, x 349 (the example input, "
-          f"--full) = ~{per_point * 349 / 1e9:.1f} GB")
+          f"= ~{per_point * (c.get('structures') or 0) / 1e9:.1f} GB, x 289 (the example input without "
+          f"symmetry_reduction, --full) = ~{per_point * 289 / 1e9:.1f} GB")
     if REPORT.notes:
         print("notes:")
         for note in REPORT.notes:
@@ -1474,17 +1489,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep", action="store_true", help="keep the temp dir")
     parser.add_argument("--workers", type=int, default=4, help="jobs run in parallel per tick")
     parser.add_argument("--full", action="store_true",
-                        help="the example's own seeds_per_image = 8 (349 structures, "
-                             "~15 min); default: seeds_per_image = 1 (~80 structures)")
+                        help="symmetry_reduction = false: every path and image "
+                             "(289 structures, ~5 min); default: the example as it is "
+                             "(symmetry_reduction = true, 63 structures, ~4.5 min)")
     parser.add_argument("--seeds-per-image", type=int, default=None,
-                        help="override seeds_per_image (wins over --full)")
+                        help="override seeds_per_image of the example (8)")
     parser.add_argument("--path-images", type=int, default=None,
                         help="override path_images of the example (default: keep, 8)")
     args = parser.parse_args(argv)
-    if args.seeds_per_image is None and not args.full:
-        # Every job imports pymatgen in collect_result (~6 s CPU): 349 jobs take ~10 min
-        args.seeds_per_image = 1
-
     sys.path.insert(0, str(REPO_ROOT))
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     root = Path(tempfile.mkdtemp(prefix="pipeline_sim_"))
@@ -1492,6 +1504,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Pipeline simulation in {root}\npython: {sys.executable}")
     print(f"path_images = {args.path_images or 'as in the example (8)'}, seeds_per_image = "
           f"{args.seeds_per_image if args.seeds_per_image is not None else 'as in the example (8)'}"
+          f", symmetry_reduction = {'false (--full)' if args.full else 'as in the example'}"
           f", {args.workers} job(s) in parallel")
     sim = Sim(args, root)
     t0 = time.monotonic()

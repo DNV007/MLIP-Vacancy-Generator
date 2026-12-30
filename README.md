@@ -46,10 +46,33 @@ PYTHON_MODULE=devel/python/3.13.3 bash python_dependencies/create_venv.sh   # cl
 | `pymatgen`, `numpy` | everything |
 | `h5py` | the database (`[database]`, `collect_result`) |
 | `ase` | optional: `.extxyz` export, SOAP pruning |
-| `dscribe` | optional: SOAP diversity pruning (does not import with NumPy 2.5; its Numba needs NumPy <= 2.4) |
+| `dscribe` | optional: SOAP diversity pruning (needs a numba that supports your NumPy; `create_venv_py3-13.sh` pins `numba>=0.61`) |
 | `pytest`, `ruff` | tests, lint |
 
 Python ≥ 3.11.
+
+### Python 3.13
+
+The cluster uses Python 3.13 (module `devel/python/3.13.3` on JUSTUS 2). Everything
+was tested on 3.13 (2026-12-30, Python 3.13.18: all tests and both simulations
+pass; dscribe imports and computes SOAP vectors, the SOAP pruning itself is only
+tested with a stub). `create_venv_py3-13.sh` makes a venv with exactly this version:
+
+```bash
+bash python_dependencies/create_venv_py3-13.sh                # venv at ~/vacancy_generator_env_py3-13
+PYTHON_MODULE=devel/python/3.13.3 bash python_dependencies/create_venv_py3-13.sh   # cluster
+NO_DSCRIBE=1 bash python_dependencies/create_venv_py3-13.sh   # without SOAP pruning
+source ~/vacancy_generator_env_py3-13/bin/activate
+```
+
+A venv always uses the Python it was made from; it cannot bring its own. The script
+takes Python 3.13 from `PYTHON_MODULE` if set, else `python3.13` on `PATH`
+(Fedora: `sudo dnf install python3.13`), else from [uv](https://docs.astral.sh/uv/),
+which installs it with `uv python install 3.13` if needed.
+
+Differences from `create_venv.sh`: Python 3.13 is enforced, and `numba>=0.61` is added.
+Without that bound pip picks numba 0.53 for dscribe, which cannot be built on Python
+3.13. With a current numba (0.68), dscribe also works with NumPy 2.5.
 
 ---
 

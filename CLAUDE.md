@@ -74,6 +74,12 @@ ruff check --select F vacancy_generator tests
 Environments: `python_dependencies/create_conda_env.sh` (conda-forge) and
 `python_dependencies/create_venv.sh` (venv + pip) install everything below; both
 hold the same package list, so change them together.
+`python_dependencies/create_venv_py3-13.sh` (user decision 2026-12-30: a separate
+script, `create_venv.sh` stays as it is) makes a Python 3.13 venv (the cluster's
+version; Python from `PYTHON_MODULE`, `python3.13` on PATH or uv) with the same
+packages plus `numba>=0.61`, without which pip picks numba 0.53 for dscribe, which does not
+build on 3.13; copy package-list changes there too. Everything passes on 3.13.18
+(2026-12-30), see README.md, "Python 3.13".
 
 Required packages: `pymatgen`, `numpy`. Optional: `ase` (enables `.extxyz`
 export), `dscribe` (enables SOAP-based diversity pruning), `h5py` (needed only
@@ -81,7 +87,8 @@ by `ml_database/`, i.e. when `[database]` is enabled). Availability is
 probed once in `_compat.py` (`ASE_ADAPTOR_AVAILABLE`, `ASE_IO_AVAILABLE`,
 `DSCRIBE_AVAILABLE`) and checked everywhere else instead of re-importing.
 `dscribe` does not import in the ASE env (its Numba needs NumPy <= 2.4, the env has
-2.5), so the SOAP path is only tested with a stub.
+2.5), so the SOAP path is only tested with a stub. With numba 0.68 (the 3.13 venv) it
+imports with NumPy 2.5.
 
 `pytest tests/ -q`, `python tests/simulation.py` and `python tests/pipeline_simulation.py`
 are green (695 tests pass; all 3 simulation cases complete; all pipeline checks pass).

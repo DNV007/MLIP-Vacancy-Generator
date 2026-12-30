@@ -255,4 +255,6 @@ The duplicated `distance_filter_reason` line is gone (`io._filter_fields`), and 
 
 - **Real SOAP path untested**: `dscribe` does not import in the ASE conda env (its
   Numba needs NumPy <= 2.4, the env has 2.5). `diversity.defect_local_soap_vectors`
-  and the SOAP pruning are only tested with a stub descriptor.
+  and the SOAP pruning are only tested with a stub descriptor. Now possible: in the
+  Python 3.13 venv (`create_venv_py3-13.sh`, numba 0.68) dscribe imports and computes
+  SOAP vectors with NumPy 2.5 (checked 2026-12-30).
